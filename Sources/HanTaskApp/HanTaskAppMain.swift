@@ -144,11 +144,19 @@ private struct MenuBarContentView: View {
                     .font(.caption2)
                     .foregroundStyle(.secondary)
                 Spacer()
-                Button("GUI 종료") {
+                Button {
                     NSApplication.shared.terminate(nil)
+                } label: {
+                    Image(systemName: "power")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 24, height: 24)
+                        .contentShape(Rectangle())
                 }
-                .controlSize(.small)
+                .buttonStyle(.plain)
                 .focusEffectDisabled()
+                .help("GUI 종료 (작업은 계속 유지됨)")
+                .accessibilityLabel("GUI 종료")
             }
         }
         .padding(14)
