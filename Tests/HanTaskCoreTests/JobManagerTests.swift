@@ -156,4 +156,69 @@ final class JobManagerTests: XCTestCase {
 
         await manager.shutdown()
     }
+
+    func testUpdateRunningKeepAliveRestartsWithNewConfig() async throws {
+        let (dir, paths, store, manager) = try makeFixture()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        try await manager.start(enableCronLoop: false)
+        let initial = JobDefinition(
+            name: "edit-worker",
+            kind: .keepAlive,
+            command: ["/bin/sh", "-c", "echo $VER; sleep 30"],
+            environment: ["VER": "first"]
+        )
+        let addResp = await manager.handle(.add(initial))
+        XCTAssertTrue(addResp.ok)
+        let pid1 = (await manager.handle(.list)).jobs?.first?.pid
+        XCTAssertNotNil(pid1)
+
+        // Wait until the first process writes its output before sending SIGTERM via update.
+        let logURL = try paths.logFileURL(forJobName: "edit-worker")
+        for _ in 0..<20 {
+            if let text = try? String(contentsOf: logURL, encoding: .utf8), text.contains("first") {
+                break
+            }
+            try await Task.sleep(for: .milliseconds(25))
+        }
+
+        let updated = JobDefinition(
+            name: "edit-worker",
+            kind: .keepAlive,
+            command: ["/bin/sh", "-c", "echo $VER; sleep 30"],
+            environment: ["VER": "second"]
+        )
+        let updateResp = await manager.handle(.update(originalName: "edit-worker", job: updated))
+        XCTAssertTrue(updateResp.ok)
+        let pid2 = (await manager.handle(.list)).jobs?.first?.pid
+        XCTAssertNotNil(pid2)
+        XCTAssertNotEqual(pid1, pid2)
+
+        try await Task.sleep(for: .milliseconds(150))
+        let runs = try await store.recentRuns(forJobName: "edit-worker", limit: 10)
+        XCTAssertEqual(runs.count, 2)
+        XCTAssertEqual(runs.first?.trigger, "config-update")
+
+        let logContent = try String(contentsOf: paths.logFileURL(forJobName: "edit-worker"), encoding: .utf8)
+        XCTAssertTrue(logContent.contains("first"), "Log missing initial output: \(logContent)")
+        XCTAssertTrue(logContent.contains("second"), "Log missing updated output: \(logContent)")
+
+        await manager.shutdown()
+    }
+
+    func testRejectsShellBuiltinExec() async throws {
+        let (dir, _, _, manager) = try makeFixture()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        try await manager.start(enableCronLoop: false)
+        let bad = JobDefinition(
+            name: "bad-exec",
+            kind: .keepAlive,
+            command: ["exec", "/opt/homebrew/bin/macmon", "serve", "--host", "127.0.0.1"]
+        )
+        let resp = await manager.handle(.add(bad))
+        XCTAssertFalse(resp.ok)
+        XCTAssertTrue(resp.error?.contains("exec") == true)
+        await manager.shutdown()
+    }
 }

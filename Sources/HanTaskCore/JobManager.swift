@@ -75,6 +75,9 @@ public actor JobManager {
             case .add(let job):
                 try await add(job: job)
                 return .success(message: "작업을 등록했습니다: \(job.name)")
+            case .update(let originalName, let job):
+                try await update(originalName: originalName, job: job)
+                return .success(message: "작업을 수정했습니다: \(job.name)")
             case .remove(let name):
                 try await remove(name: name)
                 return .success(message: "작업을 삭제했습니다: \(name)")
@@ -163,10 +166,15 @@ public actor JobManager {
         return snapshots
     }
 
-    private func add(job: JobDefinition) async throws {
+    private func validateJob(_ job: JobDefinition) throws {
         try HanTaskPaths.validateJobName(job.name)
         guard !job.command.isEmpty else {
             throw HanTaskError.emptyCommand
+        }
+        if job.command[0] == "exec" {
+            throw HanTaskError.ipcError(
+                "exec는 셸 내장 명령입니다. hantaskd는 명령을 직접 실행하므로 'exec' 없이 경로/명령만 입력하세요 (예: /opt/homebrew/bin/macmon serve --host 127.0.0.1)."
+            )
         }
         if job.kind == .cron {
             guard let expr = job.cronExpression else {
@@ -181,7 +189,10 @@ public actor JobManager {
                 throw HanTaskError.ipcError("작업 디렉터리가 존재하지 않습니다: \(expanded)")
             }
         }
+    }
 
+    private func add(job: JobDefinition) async throws {
+        try validateJob(job)
         try await store.addJob(job)
 
         if job.enabled && !isShuttingDown {
@@ -196,6 +207,25 @@ public actor JobManager {
             case .onLogin, .cron:
                 break
             }
+        }
+    }
+
+    private func update(originalName: String, job: JobDefinition) async throws {
+        try validateJob(job)
+        let wasRunning = running[originalName] != nil
+        restartTasks[originalName]?.cancel()
+        restartTasks.removeValue(forKey: originalName)
+        restartCounts[originalName] = 0
+        lastCronMinuteByJob.removeValue(forKey: originalName)
+
+        let updated = try await store.updateJob(originalName: originalName, job: job)
+
+        if wasRunning {
+            await terminateProcess(forJobName: originalName)
+        }
+
+        if updated.enabled && !isShuttingDown && (updated.kind == .keepAlive || (wasRunning && updated.kind != .cron)) {
+            try await launch(job: updated, trigger: "config-update")
         }
     }
 
@@ -285,8 +315,14 @@ public actor JobManager {
             throw error
         }
 
-        let process = Process()
         let executable = job.command[0]
+        if executable == "exec" {
+            try? logHandle.close()
+            throw HanTaskError.ipcError(
+                "exec는 셸 내장 명령입니다. hantaskd는 명령을 직접 실행하므로 'exec' 없이 경로/명령만 입력하세요 (예: /opt/homebrew/bin/macmon serve --host 127.0.0.1)."
+            )
+        }
+        let process = Process()
         if executable.contains("/") {
             process.executableURL = URL(fileURLWithPath: executable)
             process.arguments = Array(job.command.dropFirst())
@@ -296,6 +332,9 @@ public actor JobManager {
         }
 
         var env = ProcessInfo.processInfo.environment
+        if job.environment["PATH"] == nil {
+            env["PATH"] = Self.augmentedDefaultPath(existing: env["PATH"])
+        }
         for (k, v) in job.environment {
             env[k] = v
         }
@@ -488,6 +527,17 @@ public actor JobManager {
                 )
             }
         }
+    }
+
+    private static func augmentedDefaultPath(existing: String?) -> String {
+        var components = (existing ?? "/usr/bin:/bin:/usr/sbin:/sbin")
+            .split(separator: ":")
+            .map(String.init)
+        let extras = ["/opt/homebrew/bin", "/opt/homebrew/sbin", "/usr/local/bin"]
+        for dir in extras where !components.contains(dir) {
+            components.append(dir)
+        }
+        return components.joined(separator: ":")
     }
 
     private func appendLogLine(jobName: String, line: String) {

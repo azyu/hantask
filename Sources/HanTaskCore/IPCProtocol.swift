@@ -4,6 +4,7 @@ public enum IPCRequest: Codable, Sendable {
     case ping
     case list
     case add(JobDefinition)
+    case update(originalName: String, job: JobDefinition)
     case remove(name: String)
     case start(name: String)
     case stop(name: String)

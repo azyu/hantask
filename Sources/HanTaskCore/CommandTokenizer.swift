@@ -59,4 +59,24 @@ public enum CommandTokenizer {
         }
         return tokens
     }
+
+    public static func format(_ tokens: [String]) -> String {
+        tokens.map { token in
+            if token.isEmpty {
+                return "''"
+            }
+            let needsQuoting = token.contains { ch in
+                ch.isWhitespace || ch == "'" || ch == "\"" || ch == "\\" || ch == "$" || ch == "`"
+                    || ch == ";" || ch == "&" || ch == "|" || ch == "<" || ch == ">" || ch == "(" || ch == ")"
+            }
+            guard needsQuoting else { return token }
+            if !token.contains("'") {
+                return "'\(token)'"
+            }
+            let escaped = token
+                .replacingOccurrences(of: "\\", with: "\\\\")
+                .replacingOccurrences(of: "\"", with: "\\\"")
+            return "\"\(escaped)\""
+        }.joined(separator: " ")
+    }
 }

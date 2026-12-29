@@ -9,6 +9,7 @@ final class DaemonViewModel {
     var jobs: [JobStatusSnapshot] = []
     var lastError: String?
     var selectedJobName: String?
+    var editingJob: JobDefinition?
     var selectedRuns: [JobRun] = []
     var selectedLogText: String = ""
     var isBusy = false
@@ -67,6 +68,14 @@ final class DaemonViewModel {
 
     func addJob(_ job: JobDefinition) async -> Bool {
         await perform(.add(job))
+    }
+
+    func updateJob(originalName: String, job: JobDefinition) async -> Bool {
+        let ok = await perform(.update(originalName: originalName, job: job))
+        if ok && selectedJobName == originalName {
+            await refreshSelectedDetails()
+        }
+        return ok
     }
 
     func startJob(_ name: String) async {

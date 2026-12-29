@@ -49,6 +49,7 @@ struct HanTaskCLI: AsyncParsableCommand {
             Ping.self,
             List.self,
             Add.self,
+            Edit.self,
             Start.self,
             Stop.self,
             Remove.self,
@@ -222,6 +223,149 @@ extension HanTaskCLI {
         }
     }
 
+    struct Edit: AsyncParsableCommand {
+        static let configuration = CommandConfiguration(abstract: "기존 작업 설정을 편집합니다(작업 이름 유지).")
+        @OptionGroup var globals: GlobalOptions
+
+        @Argument(help: "편집할 작업 이름")
+        var name: String
+
+        @Flag(name: .long, help: "장기 실행 작업으로 변경")
+        var keepAlive = false
+
+        @Flag(name: .long, help: "로그인(데몬 시작) 시 1회 실행 작업으로 변경")
+        var onLogin = false
+
+        @Option(name: .long, help: "cron 예약 표현식 (예: \"0 3 * * *\")")
+        var cron: String?
+
+        @Option(name: .long, help: "잠자기 중 놓친 cron 예약 처리 (skip, run-once)")
+        var missed: MissedSchedulePolicy?
+
+        @Option(name: .long, help: "작업 디렉터리 경로")
+        var cwd: String?
+
+        @Flag(name: .long, help: "작업 디렉터리 설정 제거")
+        var clearCwd = false
+
+        @Option(name: .long, help: "환경 변수 전체 교체 (KEY=VALUE, 여러 번 지정 가능)")
+        var env: [String] = []
+
+        @Flag(name: .long, help: "환경 변수 전체 제거")
+        var clearEnv = false
+
+        @Option(name: .long, help: "재시작 정책 (never, on-failure, always)")
+        var restart: RestartPolicy?
+
+        @Flag(name: .long, help: "활성 상태로 변경")
+        var enabled = false
+
+        @Flag(name: .long, help: "비활성 상태로 변경")
+        var disabled = false
+
+        @Argument(parsing: .postTerminator, help: "새 실행 명령 (`--` 뒤에 작성, 생략 시 유지)")
+        var command: [String] = []
+
+        mutating func run() async throws {
+            let modeCount = (keepAlive ? 1 : 0) + (cron != nil ? 1 : 0) + (onLogin ? 1 : 0)
+            guard modeCount <= 1 else {
+                fputs("오류: --keep-alive, --cron, --on-login 중 최대 하나만 지정할 수 있습니다.\n", stderr)
+                Darwin.exit(1)
+            }
+            guard !(enabled && disabled) else {
+                fputs("오류: --enabled와 --disabled를 함께 지정할 수 없습니다.\n", stderr)
+                Darwin.exit(1)
+            }
+            guard !(cwd != nil && clearCwd) else {
+                fputs("오류: --cwd와 --clear-cwd를 함께 지정할 수 없습니다.\n", stderr)
+                Darwin.exit(1)
+            }
+            guard !(!env.isEmpty && clearEnv) else {
+                fputs("오류: --env와 --clear-env를 함께 지정할 수 없습니다.\n", stderr)
+                Darwin.exit(1)
+            }
+
+            let listResponse = sendOrExit(.list, options: globals)
+            guard let existing = (listResponse.jobs ?? []).first(where: { $0.job.name == name })?.job else {
+                fputs("오류: \(HanTaskError.jobNotFound(name).localizedDescription)\n", stderr)
+                Darwin.exit(1)
+            }
+
+            let newKind: JobKind
+            let newCron: String?
+            if keepAlive {
+                newKind = .keepAlive
+                newCron = nil
+            } else if onLogin {
+                newKind = .onLogin
+                newCron = nil
+            } else if let cron {
+                newKind = .cron
+                newCron = cron
+            } else {
+                newKind = existing.kind
+                newCron = existing.cronExpression
+            }
+
+            var cleanedCommand = command
+            if cleanedCommand.first == "--" {
+                cleanedCommand.removeFirst()
+            }
+            let newCommand = cleanedCommand.isEmpty ? existing.command : cleanedCommand
+
+            let newCwd: String?
+            if clearCwd {
+                newCwd = nil
+            } else if let cwd {
+                newCwd = cwd
+            } else {
+                newCwd = existing.workingDirectory
+            }
+
+            let newEnv: [String: String]
+            if clearEnv {
+                newEnv = [:]
+            } else if !env.isEmpty {
+                var envDict: [String: String] = [:]
+                for entry in env {
+                    guard let eq = entry.firstIndex(of: "="), eq != entry.startIndex else {
+                        fputs("오류: \(HanTaskError.invalidEnvironmentEntry(entry).localizedDescription)\n", stderr)
+                        Darwin.exit(1)
+                    }
+                    envDict[String(entry[..<eq])] = String(entry[entry.index(after: eq)...])
+                }
+                newEnv = envDict
+            } else {
+                newEnv = existing.environment
+            }
+
+            let newEnabled: Bool
+            if enabled {
+                newEnabled = true
+            } else if disabled {
+                newEnabled = false
+            } else {
+                newEnabled = existing.enabled
+            }
+
+            let updated = JobDefinition(
+                name: existing.name,
+                kind: newKind,
+                command: newCommand,
+                cronExpression: newCron,
+                workingDirectory: newCwd,
+                environment: newEnv,
+                restartPolicy: restart ?? existing.restartPolicy,
+                missedSchedulePolicy: missed ?? existing.missedSchedulePolicy,
+                enabled: newEnabled,
+                createdAt: existing.createdAt,
+                updatedAt: Date()
+            )
+            let response = sendOrExit(.update(originalName: existing.name, job: updated), options: globals)
+            print(response.message ?? "수정 완료")
+        }
+    }
+
     struct Start: AsyncParsableCommand {
         static let configuration = CommandConfiguration(abstract: "작업을 수동으로 시작합니다.")
         @OptionGroup var globals: GlobalOptions
@@ -279,13 +423,13 @@ extension HanTaskCLI {
                 return
             }
 
-            print("ID    STATUS     PID      CODE  TRIGGER      STARTED              FINISHED")
+            print("ID    STATUS     PID      CODE  TRIGGER        STARTED              FINISHED")
             for run in runs {
                 let idStr = String(run.id).padding(toLength: 4, withPad: " ", startingAt: 0)
                 let statusStr = run.status.rawValue.padding(toLength: 9, withPad: " ", startingAt: 0)
                 let pidStr = (run.pid.map(String.init) ?? "-").padding(toLength: 7, withPad: " ", startingAt: 0)
                 let codeStr = (run.exitCode.map(String.init) ?? "-").padding(toLength: 4, withPad: " ", startingAt: 0)
-                let triggerStr = run.trigger.padding(toLength: 11, withPad: " ", startingAt: 0)
+                let triggerStr = run.trigger.padding(toLength: 13, withPad: " ", startingAt: 0)
                 let started = formatDate(run.startedAt)
                 let finished = formatDate(run.finishedAt)
                 print("\(idStr)  \(statusStr)  \(pidStr)  \(codeStr)  \(triggerStr)  \(started)  \(finished)")

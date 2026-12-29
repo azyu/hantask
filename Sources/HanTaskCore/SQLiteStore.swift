@@ -109,6 +109,58 @@ public actor SQLiteStore {
         return sqlite3_changes(db) > 0
     }
 
+    public func updateJob(originalName: String, job: JobDefinition) throws -> JobDefinition {
+        let db = try requireDB()
+        guard let existing = try getJob(name: originalName) else {
+            throw HanTaskError.jobNotFound(originalName)
+        }
+        guard job.name == originalName else {
+            throw HanTaskError.ipcError("작업 이름은 편집할 수 없습니다. 이름을 바꾸려면 새 작업을 추가하세요.")
+        }
+
+        let updatedAt = Date()
+        let commandJSON = try encodeString(job.command)
+        let envJSON = try encodeString(job.environment)
+        let sql = """
+            UPDATE jobs
+            SET kind = ?, command_json = ?, cron_expression = ?, working_directory = ?,
+                environment_json = ?, restart_policy = ?, missed_schedule_policy = ?,
+                enabled = ?, updated_at = ?
+            WHERE name = ?;
+            """
+        let stmt = try prepare(db, sql: sql)
+        defer { sqlite3_finalize(stmt) }
+
+        bindText(stmt, index: 1, value: job.kind.rawValue)
+        bindText(stmt, index: 2, value: commandJSON)
+        bindOptionalText(stmt, index: 3, value: job.cronExpression)
+        bindOptionalText(stmt, index: 4, value: job.workingDirectory)
+        bindText(stmt, index: 5, value: envJSON)
+        bindText(stmt, index: 6, value: job.restartPolicy.rawValue)
+        bindText(stmt, index: 7, value: job.missedSchedulePolicy.rawValue)
+        sqlite3_bind_int(stmt, 8, job.enabled ? 1 : 0)
+        sqlite3_bind_double(stmt, 9, updatedAt.timeIntervalSince1970)
+        bindText(stmt, index: 10, value: originalName)
+
+        guard sqlite3_step(stmt) == SQLITE_DONE else {
+            throw lastError(db)
+        }
+
+        return JobDefinition(
+            name: originalName,
+            kind: job.kind,
+            command: job.command,
+            cronExpression: job.cronExpression,
+            workingDirectory: job.workingDirectory,
+            environment: job.environment,
+            restartPolicy: job.restartPolicy,
+            missedSchedulePolicy: job.missedSchedulePolicy,
+            enabled: job.enabled,
+            createdAt: existing.createdAt,
+            updatedAt: updatedAt
+        )
+    }
+
     public func setJobEnabled(name: String, enabled: Bool, updatedAt: Date = Date()) throws -> JobDefinition? {
         let db = try requireDB()
         let stmt = try prepare(db, sql: "UPDATE jobs SET enabled = ?, updated_at = ? WHERE name = ?;")

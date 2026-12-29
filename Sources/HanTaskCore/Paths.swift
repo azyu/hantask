@@ -11,6 +11,10 @@ public struct HanTaskPaths: Sendable, Equatable {
         homeDirectoryURL.appendingPathComponent("hantaskd.sock")
     }
 
+    public var guiLockURL: URL {
+        homeDirectoryURL.appendingPathComponent("hantask-gui.lock")
+    }
+
     public var logsDirectoryURL: URL {
         homeDirectoryURL.appendingPathComponent("logs", isDirectory: true)
     }

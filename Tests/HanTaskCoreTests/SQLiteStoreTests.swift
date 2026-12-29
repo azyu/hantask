@@ -113,4 +113,56 @@ final class SQLiteStoreTests: XCTestCase {
         let missing = try await store.setJobEnabled(name: "does-not-exist", enabled: false)
         XCTAssertNil(missing)
     }
+
+    func testUpdateJobPreservesCreatedAtAndRuns() async throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let store = try SQLiteStore(databaseURL: dir.appendingPathComponent("test.sqlite3"))
+        let createdAt = Date(timeIntervalSince1970: 1_700_000_000)
+        let original = JobDefinition(
+            name: "editable",
+            kind: .keepAlive,
+            command: ["/bin/echo", "v1"],
+            workingDirectory: "/tmp",
+            environment: ["VER": "1"],
+            restartPolicy: .onFailure,
+            enabled: true,
+            createdAt: createdAt,
+            updatedAt: createdAt
+        )
+        try await store.addJob(original)
+        let runId = try await store.recordRunStart(jobName: "editable", pid: 1234, trigger: "keep-alive", startedAt: createdAt)
+        try await store.recordRunFinish(runId: runId, status: .stopped, exitCode: 15, finishedAt: createdAt.addingTimeInterval(5))
+
+        let edited = JobDefinition(
+            name: "editable",
+            kind: .keepAlive,
+            command: ["/bin/echo", "v2"],
+            workingDirectory: nil,
+            environment: ["VER": "2"],
+            restartPolicy: .always,
+            enabled: true,
+            createdAt: Date(timeIntervalSince1970: 1_800_000_000),
+            updatedAt: Date()
+        )
+        let updated = try await store.updateJob(originalName: "editable", job: edited)
+        XCTAssertEqual(updated.command, ["/bin/echo", "v2"])
+        XCTAssertNil(updated.workingDirectory)
+        XCTAssertEqual(updated.environment, ["VER": "2"])
+        XCTAssertEqual(updated.restartPolicy, .always)
+        XCTAssertEqual(updated.createdAt, createdAt)
+
+        let runs = try await store.recentRuns(forJobName: "editable", limit: 10)
+        XCTAssertEqual(runs.count, 1)
+        XCTAssertEqual(runs.first?.id, runId)
+
+        let renamed = JobDefinition(name: "renamed", kind: .keepAlive, command: ["/bin/echo", "x"])
+        do {
+            _ = try await store.updateJob(originalName: "editable", job: renamed)
+            XCTFail("Expected rename rejection")
+        } catch {
+            // Expected.
+        }
+    }
 }
