@@ -8,6 +8,7 @@ public struct LaunchAgentConfig: Sendable, Equatable {
     public let standardErrorPath: String
     public let runAtLoad: Bool
     public let keepAlive: Bool
+    public let keepAliveOnCrashOnly: Bool
 
     public init(
         label: String = "io.github.azyu.HanTask",
@@ -16,7 +17,8 @@ public struct LaunchAgentConfig: Sendable, Equatable {
         standardOutPath: String,
         standardErrorPath: String,
         runAtLoad: Bool = true,
-        keepAlive: Bool = true
+        keepAlive: Bool = true,
+        keepAliveOnCrashOnly: Bool = true
     ) {
         self.label = label
         self.daemonExecutablePath = daemonExecutablePath
@@ -25,6 +27,7 @@ public struct LaunchAgentConfig: Sendable, Equatable {
         self.standardErrorPath = standardErrorPath
         self.runAtLoad = runAtLoad
         self.keepAlive = keepAlive
+        self.keepAliveOnCrashOnly = keepAliveOnCrashOnly
     }
 
     public static func defaultInstallURL(label: String = "io.github.azyu.HanTask") -> URL {
@@ -38,11 +41,12 @@ public struct LaunchAgentConfig: Sendable, Equatable {
             programArguments.append(contentsOf: ["--home", homeDirectory])
         }
 
+        let keepAliveValue: Any = keepAlive && keepAliveOnCrashOnly ? ["SuccessfulExit": false] : keepAlive
         let dict: [String: Any] = [
             "Label": label,
             "ProgramArguments": programArguments,
             "RunAtLoad": runAtLoad,
-            "KeepAlive": keepAlive,
+            "KeepAlive": keepAliveValue,
             "StandardOutPath": standardOutPath,
             "StandardErrorPath": standardErrorPath,
             "ProcessType": "Background",

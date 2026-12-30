@@ -19,7 +19,7 @@ final class LaunchAgentPlistTests: XCTestCase {
 
         XCTAssertEqual(parsed["Label"] as? String, "io.github.azyu.HanTask")
         XCTAssertEqual(parsed["RunAtLoad"] as? Bool, true)
-        XCTAssertEqual(parsed["KeepAlive"] as? Bool, true)
+        XCTAssertEqual(parsed["KeepAlive"] as? [String: Bool], ["SuccessfulExit": false])
         XCTAssertEqual(parsed["ProcessType"] as? String, "Background")
         XCTAssertEqual(
             parsed["ProgramArguments"] as? [String],
@@ -42,5 +42,17 @@ final class LaunchAgentPlistTests: XCTestCase {
             parsed["ProgramArguments"] as? [String],
             ["/Applications/HanTask.app/Contents/MacOS/hantaskd"]
         )
+    }
+
+    func testExplicitBooleanKeepAlive() throws {
+        for enabled in [true, false] {
+            let config = LaunchAgentConfig(
+                daemonExecutablePath: "/tmp/hantaskd", standardOutPath: "/tmp/out", standardErrorPath: "/tmp/err",
+                keepAlive: enabled, keepAliveOnCrashOnly: false
+            )
+            let data = Data(try config.renderXML().utf8)
+            let parsed = try XCTUnwrap(PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any])
+            XCTAssertEqual(parsed["KeepAlive"] as? Bool, enabled)
+        }
     }
 }

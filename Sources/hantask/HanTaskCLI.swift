@@ -40,6 +40,33 @@ private func formatDate(_ date: Date?) -> String {
     return formatter.string(from: date)
 }
 
+private func printTable(headers: [String], rows: [[String]]) {
+    var widths = headers.map(\.count)
+    for row in rows {
+        for (i, col) in row.enumerated() {
+            widths[i] = max(widths[i], col.count)
+        }
+    }
+
+    func formatRow(_ cols: [String]) -> String {
+        cols.enumerated().map { idx, text in
+            if idx == cols.count - 1 { return text }
+            return text + String(repeating: " ", count: widths[idx] - text.count)
+        }.joined(separator: "  ")
+    }
+
+    print(formatRow(headers))
+    for row in rows {
+        print(formatRow(row))
+    }
+}
+
+private func printJSON(_ value: some Encodable) throws {
+    let encoder = IPCCoding.makeEncoder()
+    encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+    print(String(decoding: try encoder.encode(value), as: UTF8.self))
+}
+
 @main
 struct HanTaskCLI: AsyncParsableCommand {
     static let configuration = CommandConfiguration(
@@ -78,9 +105,13 @@ extension HanTaskCLI {
         static let configuration = CommandConfiguration(abstract: "등록된 작업과 상태를 목록으로 표시합니다.")
         @OptionGroup var globals: GlobalOptions
 
+        @Flag(name: .long, help: "JSON 형식으로 출력")
+        var json = false
+
         mutating func run() async throws {
             let response = sendOrExit(.list, options: globals)
             let jobs = response.jobs ?? []
+            if json { return try printJSON(jobs) }
             if jobs.isEmpty {
                 print("등록된 작업이 없습니다.")
                 return
@@ -90,7 +121,7 @@ extension HanTaskCLI {
             let rows: [[String]] = jobs.map { snap in
                 let status: String
                 if !snap.job.enabled {
-                    status = "disabled"
+                    status = snap.isRunning ? "running(disabled)" : "disabled"
                 } else if snap.isRunning {
                     status = "running"
                 } else if let last = snap.lastRun {
@@ -117,24 +148,7 @@ extension HanTaskCLI {
                 return [snap.job.name, snap.job.kind.rawValue, status, pidStr, schedule, timeInfo]
             }
 
-            var widths = headers.map(\.count)
-            for row in rows {
-                for (i, col) in row.enumerated() {
-                    widths[i] = max(widths[i], col.count)
-                }
-            }
-
-            func formatRow(_ cols: [String]) -> String {
-                cols.enumerated().map { idx, text in
-                    if idx == cols.count - 1 { return text }
-                    return text.padding(toLength: widths[idx], withPad: " ", startingAt: 0)
-                }.joined(separator: "  ")
-            }
-
-            print(formatRow(headers))
-            for row in rows {
-                print(formatRow(row))
-            }
+            printTable(headers: headers, rows: rows)
         }
     }
 
@@ -199,6 +213,7 @@ extension HanTaskCLI {
                 envDict[key] = value
             }
 
+            try JobDefinition.validateEnvironment(envDict)
             let kind: JobKind
             if keepAlive {
                 kind = .keepAlive
@@ -339,6 +354,7 @@ extension HanTaskCLI {
                 newEnv = existing.environment
             }
 
+            try JobDefinition.validateEnvironment(newEnv)
             let newEnabled: Bool
             if enabled {
                 newEnabled = true
@@ -355,7 +371,7 @@ extension HanTaskCLI {
                 cronExpression: newCron,
                 workingDirectory: newCwd,
                 environment: newEnv,
-                restartPolicy: restart ?? existing.restartPolicy,
+                restartPolicy: restart ?? (newKind == existing.kind ? existing.restartPolicy : JobDefinition.defaultRestartPolicy(for: newKind)),
                 missedSchedulePolicy: missed ?? existing.missedSchedulePolicy,
                 enabled: newEnabled,
                 createdAt: existing.createdAt,
@@ -409,31 +425,29 @@ extension HanTaskCLI {
         static let configuration = CommandConfiguration(abstract: "작업의 실행 이력을 조회합니다.")
         @OptionGroup var globals: GlobalOptions
 
+        @Flag(name: .long, help: "JSON 형식으로 출력")
+        var json = false
+
         @Argument(help: "작업 이름")
         var name: String
 
-        @Option(name: .long, help: "표시할 최대 이력 건수")
+        @Option(name: .long, help: "표시할 최대 이력 건수 (1~500)")
         var limit: Int = 20
 
         mutating func run() async throws {
             let response = sendOrExit(.history(name: name, limit: limit), options: globals)
             let runs = response.runs ?? []
+            if json { return try printJSON(runs) }
             if runs.isEmpty {
                 print("실행 이력이 없습니다: \(name)")
                 return
             }
 
-            print("ID    STATUS     PID      CODE  TRIGGER        STARTED              FINISHED")
-            for run in runs {
-                let idStr = String(run.id).padding(toLength: 4, withPad: " ", startingAt: 0)
-                let statusStr = run.status.rawValue.padding(toLength: 9, withPad: " ", startingAt: 0)
-                let pidStr = (run.pid.map(String.init) ?? "-").padding(toLength: 7, withPad: " ", startingAt: 0)
-                let codeStr = (run.exitCode.map(String.init) ?? "-").padding(toLength: 4, withPad: " ", startingAt: 0)
-                let triggerStr = run.trigger.padding(toLength: 13, withPad: " ", startingAt: 0)
-                let started = formatDate(run.startedAt)
-                let finished = formatDate(run.finishedAt)
-                print("\(idStr)  \(statusStr)  \(pidStr)  \(codeStr)  \(triggerStr)  \(started)  \(finished)")
+            let rows = runs.map { run in
+                [String(run.id), run.status.rawValue, run.pid.map(String.init) ?? "-",
+                 run.exitCode.map(String.init) ?? "-", run.trigger, formatDate(run.startedAt), formatDate(run.finishedAt)]
             }
+            printTable(headers: ["ID", "STATUS", "PID", "CODE", "TRIGGER", "STARTED", "FINISHED"], rows: rows)
         }
     }
 
@@ -458,62 +472,46 @@ extension HanTaskCLI {
             }
 
             let url = URL(fileURLWithPath: path)
+            var info = stat()
             var offset: UInt64 = 0
-
-            if FileManager.default.fileExists(atPath: path) {
-                let data = (try? Data(contentsOf: url)) ?? Data()
-                offset = UInt64(data.count)
-                if let text = String(data: data, encoding: .utf8), !text.isEmpty {
-                    let tail = Self.tailLines(of: text, count: max(0, lines))
-                    if !tail.isEmpty {
-                        FileHandle.standardOutput.write(Data(tail.utf8))
-                        if !tail.hasSuffix("\n") {
-                            FileHandle.standardOutput.write(Data("\n".utf8))
-                        }
-                    }
-                }
-            } else if !follow {
-                print("로그 파일이 아직 없습니다: \(path)")
-                return
+            var lastInode: ino_t?
+            if follow, stat(path, &info) == 0 {
+                offset = UInt64(info.st_size)
+                lastInode = info.st_ino
+            }
+            switch LogTailReader.readTail(at: url, maxLines: max(0, lines)) {
+            case .missing:
+                if !follow { print("로그 파일이 아직 없습니다: \(path)") }
+            case .unreadable(let message):
+                fputs("오류: \(message)\n", stderr)
+            case .empty:
+                break
+            case .content(let text, _):
+                if lines > 0 { FileHandle.standardOutput.write(Data((text + "\n").utf8)) }
             }
 
             guard follow else { return }
-
             while true {
                 try await Task.sleep(for: .milliseconds(200))
-                guard FileManager.default.fileExists(atPath: path) else { continue }
                 guard let handle = try? FileHandle(forReadingFrom: url) else { continue }
+                defer { try? handle.close() }
+                guard Darwin.fstat(handle.fileDescriptor, &info) == 0 else { continue }
+                let end = UInt64(info.st_size)
+                if info.st_ino != lastInode || end < offset {
+                    offset = 0
+                    lastInode = info.st_ino
+                }
+                guard end > offset else { continue }
                 do {
-                    let end = try handle.seekToEnd()
-                    if end < offset {
-                        // Log file was truncated or rotated.
-                        offset = 0
-                    }
-                    if end > offset {
-                        try handle.seek(toOffset: offset)
-                        let chunk = try handle.readToEnd() ?? Data()
+                    try handle.seek(toOffset: offset)
+                    if let chunk = try handle.readToEnd() {
                         offset += UInt64(chunk.count)
-                        if !chunk.isEmpty {
-                            FileHandle.standardOutput.write(chunk)
-                        }
+                        FileHandle.standardOutput.write(chunk)
                     }
-                    try handle.close()
                 } catch {
-                    try? handle.close()
+                    fputs("오류: \(error.localizedDescription)\n", stderr)
                 }
             }
-        }
-
-        private static func tailLines(of text: String, count: Int) -> String {
-            guard count > 0 else { return "" }
-            let split = text.split(separator: "\n", omittingEmptySubsequences: false)
-            let trimmed: [Substring]
-            if split.last == "" {
-                trimmed = Array(split.dropLast())
-            } else {
-                trimmed = Array(split)
-            }
-            return trimmed.suffix(count).joined(separator: "\n") + (text.hasSuffix("\n") ? "\n" : "")
         }
     }
 
@@ -566,7 +564,7 @@ extension HanTaskCLI {
             let config = LaunchAgentConfig(
                 label: label,
                 daemonExecutablePath: daemonPath,
-                homeDirectory: includeHome ? paths.homeDirectoryURL.path : nil,
+                homeDirectory: (includeHome || globals.home != nil) ? paths.homeDirectoryURL.path : nil,
                 standardOutPath: "\(logsDir)/hantaskd.stdout.log",
                 standardErrorPath: "\(logsDir)/hantaskd.stderr.log"
             )

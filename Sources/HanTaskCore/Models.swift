@@ -30,6 +30,18 @@ public struct JobDefinition: Codable, Sendable, Equatable {
     public let createdAt: Date
     public let updatedAt: Date
 
+    public static func defaultRestartPolicy(for kind: JobKind) -> RestartPolicy {
+        kind == .keepAlive ? .onFailure : .never
+    }
+
+    public static func validateEnvironment(_ environment: [String: String]) throws {
+        for key in environment.keys.sorted() {
+            if key.isEmpty || key.contains("=") || key.contains(where: \.isWhitespace) {
+                throw HanTaskError.invalidEnvironmentEntry(key)
+            }
+        }
+    }
+
     public init(
         name: String,
         kind: JobKind,
@@ -49,7 +61,7 @@ public struct JobDefinition: Codable, Sendable, Equatable {
         self.cronExpression = cronExpression
         self.workingDirectory = workingDirectory
         self.environment = environment
-        self.restartPolicy = restartPolicy ?? (kind == .keepAlive ? .onFailure : .never)
+        self.restartPolicy = restartPolicy ?? Self.defaultRestartPolicy(for: kind)
         self.missedSchedulePolicy = missedSchedulePolicy
         self.enabled = enabled
         self.createdAt = createdAt
@@ -101,6 +113,7 @@ public struct JobStatusSnapshot: Codable, Sendable, Equatable {
     public let pid: Int32?
     public let lastRun: JobRun?
     public let nextRunAt: Date?
+    public let nextRestartAt: Date?
     public let restartCount: Int
     public let logPath: String
 
@@ -110,6 +123,7 @@ public struct JobStatusSnapshot: Codable, Sendable, Equatable {
         pid: Int32?,
         lastRun: JobRun?,
         nextRunAt: Date?,
+        nextRestartAt: Date? = nil,
         restartCount: Int,
         logPath: String
     ) {
@@ -118,6 +132,7 @@ public struct JobStatusSnapshot: Codable, Sendable, Equatable {
         self.pid = pid
         self.lastRun = lastRun
         self.nextRunAt = nextRunAt
+        self.nextRestartAt = nextRestartAt
         self.restartCount = restartCount
         self.logPath = logPath
     }

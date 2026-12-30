@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import SQLite3
 
@@ -8,7 +9,10 @@ public actor SQLiteStore {
     private let encoder = JSONEncoder()
     private let decoder = JSONDecoder()
 
-    public init(databaseURL: URL) throws {
+    private let maxRunsPerJob: Int
+
+    public init(databaseURL: URL, maxRunsPerJob: Int = 500) throws {
+        self.maxRunsPerJob = max(1, maxRunsPerJob)
         let fm = FileManager.default
         try fm.createDirectory(at: databaseURL.deletingLastPathComponent(), withIntermediateDirectories: true)
 
@@ -21,10 +25,18 @@ public actor SQLiteStore {
             throw HanTaskError.databaseError(msg)
         }
         self.db = opened
+        guard Darwin.chmod(databaseURL.path, 0o600) == 0 else {
+            throw HanTaskError.databaseError(String(cString: strerror(errno)))
+        }
+        for suffix in ["-wal", "-shm"] {
+            _ = Darwin.chmod(databaseURL.path + suffix, 0o600)
+        }
         try Self.exec(opened, sql: """
             PRAGMA journal_mode = WAL;
             PRAGMA foreign_keys = ON;
             PRAGMA busy_timeout = 5000;
+
+            CREATE TABLE IF NOT EXISTS daemon_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 
             CREATE TABLE IF NOT EXISTS jobs (
                 name TEXT PRIMARY KEY,
@@ -44,6 +56,7 @@ public actor SQLiteStore {
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 job_name TEXT NOT NULL REFERENCES jobs(name) ON DELETE CASCADE,
                 pid INTEGER,
+                process_start_time REAL,
                 status TEXT NOT NULL,
                 started_at REAL NOT NULL,
                 finished_at REAL,
@@ -55,12 +68,37 @@ public actor SQLiteStore {
                 ON job_runs(job_name, started_at DESC, id DESC);
             """)
         try Self.ensureMissedScheduleColumn(opened)
+        try Self.ensureProcessStartTimeColumn(opened)
     }
 
     deinit {
         if let db {
             sqlite3_close(db)
         }
+    }
+
+    public func getMeta(key: String) throws -> String? {
+        let db = try requireDB()
+        let stmt = try prepare(db, sql: "SELECT value FROM daemon_meta WHERE key = ?;")
+        defer { sqlite3_finalize(stmt) }
+        bindText(stmt, index: 1, value: key)
+        switch sqlite3_step(stmt) {
+        case SQLITE_ROW: return columnText(stmt, index: 0)
+        case SQLITE_DONE: return nil
+        default: throw lastError(db)
+        }
+    }
+
+    public func setMeta(key: String, value: String) throws {
+        let db = try requireDB()
+        let stmt = try prepare(db, sql: """
+            INSERT INTO daemon_meta (key, value) VALUES (?, ?)
+            ON CONFLICT(key) DO UPDATE SET value = excluded.value;
+            """)
+        defer { sqlite3_finalize(stmt) }
+        bindText(stmt, index: 1, value: key)
+        bindText(stmt, index: 2, value: value)
+        guard sqlite3_step(stmt) == SQLITE_DONE else { throw lastError(db) }
     }
 
     public func addJob(_ job: JobDefinition) throws {
@@ -91,7 +129,14 @@ public actor SQLiteStore {
 
         let rc = sqlite3_step(stmt)
         if rc == SQLITE_CONSTRAINT {
-            throw HanTaskError.jobAlreadyExists(job.name)
+            let ext = sqlite3_extended_errcode(db)
+            // Swift cannot import SQLite's expression macros for extended result codes.
+            let primaryKey = SQLITE_CONSTRAINT | (6 << 8)
+            let unique = SQLITE_CONSTRAINT | (8 << 8)
+            if ext == primaryKey || ext == unique {
+                throw HanTaskError.jobAlreadyExists(job.name)
+            }
+            throw lastError(db)
         }
         guard rc == SQLITE_DONE else {
             throw lastError(db)
@@ -214,7 +259,12 @@ public actor SQLiteStore {
         while true {
             let rc = sqlite3_step(stmt)
             if rc == SQLITE_ROW {
-                jobs.append(try decodeJob(stmt))
+                do {
+                    jobs.append(try decodeJob(stmt))
+                } catch {
+                    let name = columnText(stmt, index: 0) ?? "?"
+                    fputs("[hantaskd] 손상된 작업 레코드 건너뜀(\(name)): \(error.localizedDescription)\n", stderr)
+                }
             } else if rc == SQLITE_DONE {
                 break
             } else {
@@ -224,11 +274,14 @@ public actor SQLiteStore {
         return jobs
     }
 
-    public func recordRunStart(jobName: String, pid: Int32?, trigger: String, startedAt: Date = Date()) throws -> Int64 {
+    public func recordRunStart(
+        jobName: String, pid: Int32?, trigger: String, startedAt: Date = Date(),
+        processStartTime: Double? = nil
+    ) throws -> Int64 {
         let db = try requireDB()
         let sql = """
-            INSERT INTO job_runs (job_name, pid, status, started_at, trigger)
-            VALUES (?, ?, ?, ?, ?);
+            INSERT INTO job_runs (job_name, pid, status, started_at, trigger, process_start_time)
+            VALUES (?, ?, ?, ?, ?, ?);
             """
         let stmt = try prepare(db, sql: sql)
         defer { sqlite3_finalize(stmt) }
@@ -242,11 +295,23 @@ public actor SQLiteStore {
         bindText(stmt, index: 3, value: RunStatus.running.rawValue)
         sqlite3_bind_double(stmt, 4, startedAt.timeIntervalSince1970)
         bindText(stmt, index: 5, value: trigger)
+        if let processStartTime { sqlite3_bind_double(stmt, 6, processStartTime) }
 
         guard sqlite3_step(stmt) == SQLITE_DONE else {
             throw lastError(db)
         }
-        return sqlite3_last_insert_rowid(db)
+        let id = sqlite3_last_insert_rowid(db)
+        let prune = try prepare(db, sql: """
+            DELETE FROM job_runs WHERE job_name = ? AND id NOT IN (
+                SELECT id FROM job_runs WHERE job_name = ? ORDER BY started_at DESC, id DESC LIMIT ?
+            );
+            """)
+        defer { sqlite3_finalize(prune) }
+        bindText(prune, index: 1, value: jobName)
+        bindText(prune, index: 2, value: jobName)
+        sqlite3_bind_int64(prune, 3, Int64(maxRunsPerJob))
+        guard sqlite3_step(prune) == SQLITE_DONE else { throw lastError(db) }
+        return id
     }
 
     public func recordRunFinish(runId: Int64, status: RunStatus, exitCode: Int32?, finishedAt: Date = Date()) throws {
@@ -271,6 +336,29 @@ public actor SQLiteStore {
         guard sqlite3_step(stmt) == SQLITE_DONE else {
             throw lastError(db)
         }
+    }
+
+    public func latestRunsByJob() throws -> [String: JobRun] {
+        let db = try requireDB()
+        let stmt = try prepare(db, sql: """
+            SELECT id, job_name, pid, status, started_at, finished_at, exit_code, trigger
+            FROM (
+                SELECT id, job_name, pid, status, started_at, finished_at, exit_code, trigger,
+                       ROW_NUMBER() OVER (PARTITION BY job_name ORDER BY started_at DESC, id DESC) AS rn
+                FROM job_runs
+            )
+            WHERE rn = 1;
+            """)
+        defer { sqlite3_finalize(stmt) }
+        var runs: [String: JobRun] = [:]
+        var rc = sqlite3_step(stmt)
+        while rc == SQLITE_ROW {
+            let run = try decodeRun(stmt)
+            runs[run.jobName] = run
+            rc = sqlite3_step(stmt)
+        }
+        guard rc == SQLITE_DONE else { throw lastError(db) }
+        return runs
     }
 
     public func latestRun(forJobName jobName: String) throws -> JobRun? {
@@ -307,6 +395,27 @@ public actor SQLiteStore {
         return runs
     }
 
+    public func runningRuns() throws -> [(id: Int64, jobName: String, pid: Int32?, processStartTime: Double?)] {
+        let db = try requireDB()
+        let stmt = try prepare(db, sql: """
+            SELECT id, job_name, pid, process_start_time FROM job_runs WHERE status = 'running';
+            """)
+        defer { sqlite3_finalize(stmt) }
+        var rows: [(Int64, String, Int32?, Double?)] = []
+        var rc = sqlite3_step(stmt)
+        while rc == SQLITE_ROW {
+            rows.append((
+                sqlite3_column_int64(stmt, 0),
+                String(cString: sqlite3_column_text(stmt, 1)),
+                sqlite3_column_type(stmt, 2) == SQLITE_NULL ? nil : sqlite3_column_int(stmt, 2),
+                sqlite3_column_type(stmt, 3) == SQLITE_NULL ? nil : sqlite3_column_double(stmt, 3)
+            ))
+            rc = sqlite3_step(stmt)
+        }
+        guard rc == SQLITE_DONE else { throw lastError(db) }
+        return rows
+    }
+
     public func markOrphanedRunsStopped(at date: Date = Date()) throws {
         let db = try requireDB()
         let sql = """
@@ -336,23 +445,33 @@ public actor SQLiteStore {
     }
 
     private static func ensureMissedScheduleColumn(_ db: OpaquePointer) throws {
-        var stmt: OpaquePointer?
-        guard sqlite3_prepare_v2(db, "PRAGMA table_info(jobs);", -1, &stmt, nil) == SQLITE_OK, let prepared = stmt else {
-            throw HanTaskError.databaseError(String(cString: sqlite3_errmsg(db)))
-        }
-        defer { sqlite3_finalize(prepared) }
-
-        var hasColumn = false
-        while sqlite3_step(prepared) == SQLITE_ROW {
-            if let namePtr = sqlite3_column_text(prepared, 1),
-               String(cString: namePtr) == "missed_schedule_policy" {
-                hasColumn = true
-                break
-            }
-        }
-        if !hasColumn {
+        if try !hasColumn(db, table: "jobs", column: "missed_schedule_policy") {
             try exec(db, sql: "ALTER TABLE jobs ADD COLUMN missed_schedule_policy TEXT NOT NULL DEFAULT 'skip';")
         }
+    }
+
+    private static func ensureProcessStartTimeColumn(_ db: OpaquePointer) throws {
+        if try !hasColumn(db, table: "job_runs", column: "process_start_time") {
+            try exec(db, sql: "ALTER TABLE job_runs ADD COLUMN process_start_time REAL;")
+        }
+    }
+
+    private static func hasColumn(_ db: OpaquePointer, table: String, column: String) throws -> Bool {
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, "PRAGMA table_info(\(table));", -1, &stmt, nil) == SQLITE_OK else {
+            throw HanTaskError.databaseError(String(cString: sqlite3_errmsg(db)))
+        }
+        defer { sqlite3_finalize(stmt) }
+        var found = false
+        var rc = sqlite3_step(stmt)
+        while rc == SQLITE_ROW {
+            if String(cString: sqlite3_column_text(stmt, 1)) == column { found = true }
+            rc = sqlite3_step(stmt)
+        }
+        guard rc == SQLITE_DONE else {
+            throw HanTaskError.databaseError(String(cString: sqlite3_errmsg(db)))
+        }
+        return found
     }
 
     private static func exec(_ db: OpaquePointer, sql: String) throws {

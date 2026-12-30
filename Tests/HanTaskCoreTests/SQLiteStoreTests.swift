@@ -1,5 +1,7 @@
+import Darwin
 import Foundation
 import HanTaskCore
+import SQLite3
 import XCTest
 
 final class SQLiteStoreTests: XCTestCase {
@@ -163,6 +165,98 @@ final class SQLiteStoreTests: XCTestCase {
             XCTFail("Expected rename rejection")
         } catch {
             // Expected.
+        }
+    }
+
+    func testMigrationAddsMissingColumnsOnLegacySchema() async throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let url = dir.appendingPathComponent("legacy.sqlite")
+        var db: OpaquePointer?
+        XCTAssertEqual(sqlite3_open(url.path, &db), SQLITE_OK)
+        let sql = """
+            CREATE TABLE jobs (name TEXT PRIMARY KEY, kind TEXT, command_json TEXT, cron_expression TEXT,
+                working_directory TEXT, environment_json TEXT, restart_policy TEXT, enabled INTEGER,
+                created_at REAL, updated_at REAL);
+            CREATE TABLE job_runs (id INTEGER PRIMARY KEY, job_name TEXT, pid INTEGER, status TEXT,
+                started_at REAL, finished_at REAL, exit_code INTEGER, trigger TEXT);
+            INSERT INTO jobs VALUES ('old', 'keep-alive', '["sleep","30"]', NULL, NULL, '{}', 'never', 1, 1, 1);
+            INSERT INTO job_runs VALUES (1, 'old', 42, 'running', 1, NULL, NULL, 'manual');
+            """
+        XCTAssertEqual(sqlite3_exec(db, sql, nil, nil, nil), SQLITE_OK)
+        XCTAssertEqual(sqlite3_close(db), SQLITE_OK)
+
+        let store = try SQLiteStore(databaseURL: url)
+        let job = try await store.getJob(name: "old")
+        XCTAssertEqual(job?.missedSchedulePolicy, .skip)
+        let id = try await store.recordRunStart(jobName: "old", pid: 43, trigger: "restart", processStartTime: 12345.5)
+        let rows = try await store.runningRuns()
+        XCTAssertEqual(rows.count, 2)
+        let old = try XCTUnwrap(rows.first { $0.id == 1 })
+        XCTAssertEqual(old.pid, 42)
+        XCTAssertNil(old.processStartTime)
+        XCTAssertEqual(rows.first { $0.id == id }?.processStartTime, 12345.5)
+        try await store.recordRunFinish(runId: id, status: .succeeded, exitCode: 0)
+        let reopened = try SQLiteStore(databaseURL: url)
+        let running = try await reopened.runningRuns()
+        XCTAssertEqual(running.map(\.id), [1])
+    }
+
+    func testDatabasePermissionsAreOwnerOnly() throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let url = dir.appendingPathComponent("test.sqlite")
+        try Data().write(to: url)
+        XCTAssertEqual(Darwin.chmod(url.path, 0o644), 0)
+        let store = try SQLiteStore(databaseURL: url)
+        withExtendedLifetime(store) {
+            var st = stat()
+            XCTAssertEqual(stat(url.path, &st), 0)
+            XCTAssertEqual(st.st_mode & 0o777, 0o600)
+        }
+    }
+
+    func testCorruptJobRowIsSkippedInListJobs() async throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let url = dir.appendingPathComponent("test.sqlite")
+        let store = try SQLiteStore(databaseURL: url)
+        try await store.addJob(JobDefinition(name: "valid", kind: .onLogin, command: ["/bin/pwd"]))
+        var db: OpaquePointer?
+        XCTAssertEqual(sqlite3_open(url.path, &db), SQLITE_OK)
+        defer { sqlite3_close(db) }
+        let sql = """
+            INSERT INTO jobs (name, kind, command_json, environment_json, restart_policy, created_at, updated_at)
+            VALUES ('broken', 'on-login', 'bad json', '{}', 'never', 1, 1);
+            """
+        XCTAssertEqual(sqlite3_exec(db, sql, nil, nil, nil), SQLITE_OK)
+        let jobs = try await store.listJobs()
+        XCTAssertEqual(jobs.map(\.name), ["valid"])
+    }
+
+    func testLatestRunsByJobAndDaemonMetaAndPruning() async throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = try SQLiteStore(databaseURL: dir.appendingPathComponent("test.sqlite"), maxRunsPerJob: 3)
+        for name in ["a", "b"] {
+            try await store.addJob(JobDefinition(name: name, kind: .onLogin, command: ["/bin/pwd"]))
+        }
+        let other = try await store.recordRunStart(jobName: "b", pid: nil, trigger: "manual")
+        let now = Date()
+        for i in 1...5 {
+            _ = try await store.recordRunStart(jobName: "a", pid: nil, trigger: String(i), startedAt: now)
+        }
+        let runs = try await store.recentRuns(forJobName: "a")
+        XCTAssertEqual(runs.map(\.trigger), ["5", "4", "3"])
+        let latest = try await store.latestRunsByJob()
+        XCTAssertEqual(latest["a"], runs.first)
+        XCTAssertEqual(latest["b"]?.id, other)
+        let missing = try await store.getMeta(key: "tick")
+        XCTAssertNil(missing)
+        for value in ["1", "2"] {
+            try await store.setMeta(key: "tick", value: value)
+            let saved = try await store.getMeta(key: "tick")
+            XCTAssertEqual(saved, value)
         }
     }
 }
