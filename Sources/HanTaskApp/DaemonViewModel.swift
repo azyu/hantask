@@ -23,6 +23,8 @@ final class DaemonViewModel {
     var daemonStartError: String?
     var actionError: String?
     var detailError: String?
+    var statusNotice: String?
+    var cliSymlinkStatus: CLISymlinkStatus = .notInstalled
     var selectedJobName: String?
     var editingJob: JobDefinition?
     var selectedRuns: [JobRun] = []
@@ -36,7 +38,10 @@ final class DaemonViewModel {
     func clearDaemonStartError() { daemonStartError = nil }
     func clearActionError() { actionError = nil }
     func clearDetailError() { detailError = nil }
+    func clearStatusNotice() { statusNotice = nil }
     func isJobBusy(_ name: String) -> Bool { busyJobs.contains(name) }
+
+    let cliSymlinkURL: URL = CLISymlinkManager.defaultLinkURL
 
     func setDetailWindowOpen(_ open: Bool) {
         isDetailWindowOpen = open
@@ -54,6 +59,7 @@ final class DaemonViewModel {
     init(paths: HanTaskPaths = HanTaskPaths()) {
         self.paths = paths
         self.client = UnixSocketClient(socketURL: paths.socketURL)
+        refreshCLISymlinkStatus()
     }
 
     var selectedJob: JobStatusSnapshot? {
@@ -62,11 +68,54 @@ final class DaemonViewModel {
     }
 
     func bootstrap() async {
+        refreshCLISymlinkStatus()
         if await refresh(), !hasAttemptedAutoStart {
             hasAttemptedAutoStart = true
             await startDaemon()
         }
         startPolling()
+    }
+
+    func refreshCLISymlinkStatus() {
+        guard let cliURL = Self.resolveCLIExecutableURL() else {
+            cliSymlinkStatus = .notInstalled
+            return
+        }
+        cliSymlinkStatus = CLISymlinkManager.status(linkURL: cliSymlinkURL, expectedTargetURL: cliURL)
+    }
+
+    func installCLISymlink() {
+        actionError = nil
+        statusNotice = nil
+        guard let cliURL = Self.resolveCLIExecutableURL() else {
+            actionError = "hantask 실행 파일을 찾을 수 없습니다."
+            return
+        }
+        do {
+            try CLISymlinkManager.install(targetURL: cliURL, linkURL: cliSymlinkURL)
+            refreshCLISymlinkStatus()
+            statusNotice = "CLI 심볼릭 링크를 등록했습니다 (~/.local/bin/hantask)."
+        } catch {
+            refreshCLISymlinkStatus()
+            actionError = error.localizedDescription
+        }
+    }
+
+    func uninstallCLISymlink() {
+        actionError = nil
+        statusNotice = nil
+        guard let cliURL = Self.resolveCLIExecutableURL() else {
+            actionError = "hantask 실행 파일을 찾을 수 없습니다."
+            return
+        }
+        do {
+            try CLISymlinkManager.uninstall(targetURL: cliURL, linkURL: cliSymlinkURL)
+            refreshCLISymlinkStatus()
+            statusNotice = "CLI 심볼릭 링크를 해제했습니다."
+        } catch {
+            refreshCLISymlinkStatus()
+            actionError = error.localizedDescription
+        }
     }
 
     func startDaemon() async {
@@ -322,17 +371,25 @@ final class DaemonViewModel {
     }
 
     private nonisolated static func resolveDaemonExecutableURL() -> URL? {
+        resolveSiblingExecutableURL(named: "hantaskd")
+    }
+
+    nonisolated static func resolveCLIExecutableURL() -> URL? {
+        resolveSiblingExecutableURL(named: "hantask")
+    }
+
+    private nonisolated static func resolveSiblingExecutableURL(named name: String) -> URL? {
         let fm = FileManager.default
         var candidates: [URL] = []
 
         if let bundleExec = Bundle.main.executableURL {
-            candidates.append(bundleExec.deletingLastPathComponent().appendingPathComponent("hantaskd"))
+            candidates.append(bundleExec.deletingLastPathComponent().appendingPathComponent(name))
         }
         if let arg0 = CommandLine.arguments.first, !arg0.isEmpty {
             let arg0URL = URL(fileURLWithPath: arg0).standardizedFileURL
-            candidates.append(arg0URL.deletingLastPathComponent().appendingPathComponent("hantaskd"))
+            candidates.append(arg0URL.deletingLastPathComponent().appendingPathComponent(name))
         }
-        candidates.append(URL(fileURLWithPath: "/Applications/HanTask.app/Contents/MacOS/hantaskd"))
+        candidates.append(URL(fileURLWithPath: "/Applications/HanTask.app/Contents/MacOS/\(name)"))
 
         return candidates.first { fm.isExecutableFile(atPath: $0.path) }
     }

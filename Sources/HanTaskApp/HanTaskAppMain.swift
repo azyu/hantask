@@ -1,20 +1,273 @@
 import AppKit
 import Darwin
 import HanTaskCore
+import Observation
 import SwiftUI
 
-final class HanTaskAppDelegate: NSObject, NSApplicationDelegate {
-    @MainActor static weak var activeViewModel: DaemonViewModel?
-    @MainActor static var activeLock: SingleInstanceLock?
+@MainActor
+final class AppWindowCoordinator {
+    private let viewModel: DaemonViewModel
+    private let closePopover: () -> Void
+
+    private var addJobWindow: NSWindow?
+    private var editJobWindow: NSWindow?
+    private var detailWindow: NSWindow?
+    private var settingsWindow: NSWindow?
+
+    init(viewModel: DaemonViewModel, closePopover: @escaping () -> Void) {
+        self.viewModel = viewModel
+        self.closePopover = closePopover
+    }
+
+    func showAddJob() {
+        closePopover()
+        if let window = addJobWindow {
+            present(window)
+            return
+        }
+        let window = makeWindow(
+            title: "새 작업",
+            size: NSSize(width: 520, height: 580),
+            minSize: NSSize(width: 500, height: 500),
+            styleMask: [.titled, .closable, .miniaturizable, .resizable],
+            rootView: JobEditorView(viewModel: viewModel, editingJob: nil, onClose: { [weak self] in
+                self?.addJobWindow?.close()
+            })
+        )
+        addJobWindow = window
+        present(window)
+    }
+
+    func showEditJob(_ job: JobDefinition) {
+        viewModel.editingJob = job
+        closePopover()
+        if let window = editJobWindow {
+            present(window)
+            return
+        }
+        let window = makeWindow(
+            title: "작업 편집",
+            size: NSSize(width: 520, height: 610),
+            minSize: NSSize(width: 500, height: 500),
+            styleMask: [.titled, .closable, .miniaturizable, .resizable],
+            rootView: EditJobWindowView(viewModel: viewModel, onClose: { [weak self] in
+                self?.editJobWindow?.close()
+            })
+        )
+        editJobWindow = window
+        present(window)
+    }
+
+    func showJobDetail(jobName: String) {
+        closePopover()
+        if let window = detailWindow {
+            present(window)
+        } else {
+            let window = makeWindow(
+                title: "HanTask 로그 및 이력",
+                size: NSSize(width: 680, height: 520),
+                minSize: NSSize(width: 560, height: 440),
+                styleMask: [.titled, .closable, .miniaturizable, .resizable],
+                rootView: JobDetailView(viewModel: viewModel, onEdit: { [weak self] job in
+                    self?.showEditJob(job)
+                })
+            )
+            detailWindow = window
+            present(window)
+        }
+        Task { await viewModel.selectJobForDetails(jobName) }
+    }
+
+    func showSettings() {
+        closePopover()
+        if let window = settingsWindow {
+            viewModel.refreshCLISymlinkStatus()
+            present(window)
+            return
+        }
+        let window = makeWindow(
+            title: "HanTask 설정",
+            size: NSSize(width: 460, height: 340),
+            minSize: NSSize(width: 440, height: 300),
+            styleMask: [.titled, .closable],
+            rootView: SettingsView(viewModel: viewModel)
+        )
+        settingsWindow = window
+        present(window)
+    }
+
+    private func makeWindow<Content: View>(
+        title: String,
+        size: NSSize,
+        minSize: NSSize,
+        styleMask: NSWindow.StyleMask,
+        rootView: Content
+    ) -> NSWindow {
+        let controller = NSHostingController(rootView: rootView)
+        let window = NSWindow(contentViewController: controller)
+        window.title = title
+        window.styleMask = styleMask
+        window.isReleasedWhenClosed = false
+        window.setContentSize(size)
+        window.contentMinSize = minSize
+        window.center()
+        return window
+    }
+
+    private func present(_ window: NSWindow) {
+        window.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+    }
+}
+
+@MainActor
+final class HanTaskAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
+    static weak var activeViewModel: DaemonViewModel?
+    static var activeLock: SingleInstanceLock?
+
+    private var statusItem: NSStatusItem?
+    private var popover: NSPopover?
+    private var windowCoordinator: AppWindowCoordinator?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
+        guard let viewModel = Self.activeViewModel else { return }
+
+        let coordinator = AppWindowCoordinator(
+            viewModel: viewModel,
+            closePopover: { [weak self] in
+                self?.popover?.performClose(nil)
+            }
+        )
+        windowCoordinator = coordinator
+
+        let popover = NSPopover()
+        popover.behavior = .transient
+        popover.animates = true
+        let contentController = NSHostingController(
+            rootView: MenuBarContentView(
+                viewModel: viewModel,
+                onAddJob: { [weak coordinator] in coordinator?.showAddJob() },
+                onEditJob: { [weak coordinator] job in coordinator?.showEditJob(job) },
+                onInspectJob: { [weak coordinator] name in coordinator?.showJobDetail(jobName: name) },
+                onOpenSettings: { [weak coordinator] in coordinator?.showSettings() }
+            )
+        )
+        contentController.sizingOptions = .preferredContentSize
+        popover.contentViewController = contentController
+        self.popover = popover
+
+        let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        if let button = statusItem.button {
+            button.target = self
+            button.action = #selector(handleStatusItemClick(_:))
+            button.sendAction(on: [.leftMouseUp, .rightMouseUp])
+            button.toolTip = "HanTask"
+        }
+        self.statusItem = statusItem
+
+        observeStatusIcon(viewModel: viewModel)
     }
 
     func applicationWillTerminate(_ notification: Notification) {
         Self.activeViewModel?.stopPolling()
         Self.activeLock?.release()
         Self.activeLock = nil
+    }
+
+    @MainActor
+    private func observeStatusIcon(viewModel: DaemonViewModel) {
+        let iconName = withObservationTracking {
+            guard viewModel.isConnected else { return "clock.badge.exclamationmark" }
+            return viewModel.hasFailedJob ? "exclamationmark.circle" : "clock.badge.checkmark"
+        } onChange: { [weak self, weak viewModel] in
+            Task { @MainActor in
+                guard let self, let viewModel else { return }
+                self.observeStatusIcon(viewModel: viewModel)
+            }
+        }
+        if let image = NSImage(systemSymbolName: iconName, accessibilityDescription: "HanTask") {
+            image.isTemplate = true
+            statusItem?.button?.image = image
+        }
+    }
+
+    @MainActor
+    @objc private func handleStatusItemClick(_ sender: NSStatusBarButton) {
+        let event = NSApp.currentEvent
+        let isRightClick = event?.type == .rightMouseUp
+            || (event?.type == .leftMouseUp && (event?.modifierFlags.contains(.control) ?? false))
+
+        if isRightClick {
+            popover?.performClose(nil)
+            let menu = makeContextMenu()
+            menu.delegate = self
+            statusItem?.menu = menu
+            sender.performClick(nil)
+            return
+        }
+
+        guard let popover else { return }
+        if popover.isShown {
+            popover.performClose(nil)
+        } else {
+            if let viewModel = Self.activeViewModel {
+                viewModel.refreshCLISymlinkStatus()
+                Task { await viewModel.refresh() }
+            }
+            popover.show(relativeTo: sender.bounds, of: sender, preferredEdge: .minY)
+            NSApp.activate(ignoringOtherApps: true)
+        }
+    }
+
+    @MainActor
+    private func makeContextMenu() -> NSMenu {
+        let menu = NSMenu()
+
+        let settingsItem = NSMenuItem(
+            title: "설정…",
+            action: #selector(openSettingsFromMenu),
+            keyEquivalent: ","
+        )
+        settingsItem.target = self
+        settingsItem.keyEquivalentModifierMask = [.command]
+        if let image = NSImage(systemSymbolName: "gearshape", accessibilityDescription: "설정") {
+            image.isTemplate = true
+            settingsItem.image = image
+        }
+        menu.addItem(settingsItem)
+
+        menu.addItem(.separator())
+
+        let quitItem = NSMenuItem(
+            title: "종료",
+            action: #selector(quitFromMenu),
+            keyEquivalent: "q"
+        )
+        quitItem.target = self
+        quitItem.keyEquivalentModifierMask = [.command]
+        if let image = NSImage(systemSymbolName: "power", accessibilityDescription: "종료") {
+            image.isTemplate = true
+            quitItem.image = image
+        }
+        menu.addItem(quitItem)
+
+        return menu
+    }
+
+    @MainActor
+    func menuDidClose(_ menu: NSMenu) {
+        statusItem?.menu = nil
+    }
+
+    @MainActor
+    @objc private func openSettingsFromMenu() {
+        windowCoordinator?.showSettings()
+    }
+
+    @MainActor
+    @objc private func quitFromMenu() {
+        NSApplication.shared.terminate(nil)
     }
 }
 
@@ -48,40 +301,19 @@ struct HanTaskApp: App {
         }
     }
 
-    private var menuIcon: String {
-        guard viewModel.isConnected else { return "clock.badge.exclamationmark" }
-        return viewModel.hasFailedJob ? "exclamationmark.circle" : "clock.badge.checkmark"
-    }
-
     var body: some Scene {
-        MenuBarExtra("HanTask", systemImage: menuIcon) {
-            MenuBarContentView(viewModel: viewModel)
+        Settings {
+            SettingsView(viewModel: viewModel)
         }
-        .menuBarExtraStyle(.window)
-
-        Window("새 작업", id: "add-job") {
-            JobEditorView(viewModel: viewModel, editingJob: nil)
-                .frame(minWidth: 500, idealWidth: 540, minHeight: 500)
-        }
-        .defaultSize(width: 520, height: 580)
-
-        Window("작업 편집", id: "edit-job") {
-            EditJobWindowView(viewModel: viewModel)
-                .frame(minWidth: 500, idealWidth: 540, minHeight: 500)
-        }
-        .defaultSize(width: 520, height: 610)
-
-        Window("HanTask 로그 및 이력", id: "job-detail") {
-            JobDetailView(viewModel: viewModel)
-                .frame(minWidth: 560, minHeight: 440)
-        }
-        .defaultSize(width: 680, height: 520)
     }
 }
 
 private struct MenuBarContentView: View {
     @Bindable var viewModel: DaemonViewModel
-    @Environment(\.openWindow) private var openWindow
+    let onAddJob: () -> Void
+    let onEditJob: (JobDefinition) -> Void
+    let onInspectJob: (String) -> Void
+    let onOpenSettings: () -> Void
 
     @State private var pendingDeleteSnapshot: JobStatusSnapshot?
 
@@ -97,8 +329,7 @@ private struct MenuBarContentView: View {
     }
 
     private func addJob() {
-        openWindow(id: "add-job")
-        NSApp.activate(ignoringOtherApps: true)
+        onAddJob()
     }
 
     var body: some View {
@@ -151,6 +382,8 @@ private struct MenuBarContentView: View {
                 ErrorBanner(message: error, dismiss: viewModel.clearDaemonStartError)
             } else if let error = viewModel.actionError {
                 ErrorBanner(message: error, dismiss: viewModel.clearActionError)
+            } else if let notice = viewModel.statusNotice {
+                NoticeBanner(message: notice, dismiss: viewModel.clearStatusNotice)
             }
 
             Divider()
@@ -191,12 +424,10 @@ private struct MenuBarContentView: View {
                         .buttonStyle(.borderedProminent)
                 }
                 .frame(maxWidth: .infinity, minHeight: 80)
+            } else if viewModel.jobs.count > 6 {
+                ScrollView { jobListStack }.frame(height: 320)
             } else {
-                ViewThatFits(in: .vertical) {
-                    jobListStack.fixedSize(horizontal: false, vertical: true)
-                    ScrollView { jobListStack }.frame(height: 340)
-                }
-                .frame(maxHeight: 340)
+                jobListStack
             }
 
             Divider()
@@ -206,15 +437,30 @@ private struct MenuBarContentView: View {
                     .font(.caption2)
                     .foregroundStyle(.secondary)
                 Spacer()
+                Button(action: onOpenSettings) {
+                    Image(systemName: "gearshape")
+                        .font(.system(size: 13))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 24, height: 24)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .keyboardShortcut(",", modifiers: .command)
+                .help("설정 (⌘,)")
+                .accessibilityLabel("설정")
+
                 Button("종료") {
                     NSApplication.shared.terminate(nil)
                 }
                 .controlSize(.small)
-                .help("GUI 종료 (작업은 계속 유지됨)")
+                .keyboardShortcut("q", modifiers: .command)
+                .help("GUI 종료 (⌘Q · 작업은 계속 유지됨)")
             }
         }
         .padding(14)
         .frame(width: 420)
+        .fixedSize(horizontal: false, vertical: true)
+        .onAppear { viewModel.refreshCLISymlinkStatus() }
         .confirmationDialog(
             "'\(pendingDeleteSnapshot?.job.name ?? "")' 작업을 삭제할까요?",
             isPresented: Binding(
@@ -241,14 +487,10 @@ private struct MenuBarContentView: View {
                     viewModel: viewModel,
                     onDelete: { pendingDeleteSnapshot = snapshot },
                     onInspect: {
-                        openWindow(id: "job-detail")
-                        NSApp.activate(ignoringOtherApps: true)
-                        Task { await viewModel.selectJobForDetails(snapshot.job.name) }
+                        onInspectJob(snapshot.job.name)
                     },
                     onEdit: {
-                        viewModel.editingJob = snapshot.job
-                        openWindow(id: "edit-job")
-                        NSApp.activate(ignoringOtherApps: true)
+                        onEditJob(snapshot.job)
                     }
                 )
             }
@@ -388,10 +630,11 @@ private struct JobRowView: View {
 
 private struct EditJobWindowView: View {
     let viewModel: DaemonViewModel
+    let onClose: () -> Void
 
     var body: some View {
         if let job = viewModel.editingJob {
-            JobEditorView(viewModel: viewModel, editingJob: job)
+            JobEditorView(viewModel: viewModel, editingJob: job, onClose: onClose)
                 .id("\(job.name)-\(job.updatedAt.timeIntervalSince1970)")
         } else {
             Text("편집할 작업을 목록에서 선택하세요.")
@@ -420,11 +663,32 @@ private struct ErrorBanner: View {
     }
 }
 
+private struct NoticeBanner: View {
+    let message: String
+    let dismiss: () -> Void
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "checkmark.circle.fill")
+                .accessibilityHidden(true)
+            Text(message).textSelection(.enabled)
+            Spacer()
+            Button(action: dismiss) { Image(systemName: "xmark.circle.fill") }
+                .buttonStyle(.plain)
+                .accessibilityLabel("알림 닫기")
+        }
+        .font(.caption)
+        .foregroundStyle(.green)
+        .padding(8)
+        .background(Color.green.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
+    }
+}
+
 private struct JobDetailView: View {
     @State private var autoScrollToBottom = true
     @State private var didCopyLogs = false
     let viewModel: DaemonViewModel
-    @Environment(\.openWindow) private var openWindow
+    let onEdit: (JobDefinition) -> Void
 
     private func statusColor(for status: RunStatus) -> Color {
         switch status {
@@ -472,9 +736,7 @@ private struct JobDetailView: View {
                     Spacer()
                     if let snapshot = viewModel.selectedJob {
                         Button("편집") {
-                            viewModel.editingJob = snapshot.job
-                            openWindow(id: "edit-job")
-                            NSApp.activate(ignoringOtherApps: true)
+                            onEdit(snapshot.job)
                         }
                         .controlSize(.small)
                         Button(snapshot.isRunning ? "중지" : (snapshot.job.enabled ? "시작" : "1회 실행")) {

@@ -171,6 +171,7 @@ private extension View {
 struct JobEditorView: View {
     let viewModel: DaemonViewModel
     let editingJob: JobDefinition?
+    var onClose: (() -> Void)? = nil
     @Environment(\.dismiss) private var dismiss
 
     private enum Field: Hashable {
@@ -196,9 +197,10 @@ struct JobEditorView: View {
     @State private var confirmDiscard = false
     @State private var formError: String?
 
-    init(viewModel: DaemonViewModel, editingJob: JobDefinition?) {
+    init(viewModel: DaemonViewModel, editingJob: JobDefinition?, onClose: (() -> Void)? = nil) {
         self.viewModel = viewModel
         self.editingJob = editingJob
+        self.onClose = onClose
         if let job = editingJob {
             let sortedEnv = job.environment.keys.sorted().map {
                 EnvVarItem(key: $0, value: job.environment[$0] ?? "")
@@ -976,7 +978,11 @@ struct JobEditorView: View {
 
     private func closeEditor() {
         if !isEditing { resetForm() }
-        dismiss()
+        if let onClose {
+            onClose()
+        } else {
+            dismiss()
+        }
     }
 
     private func resetForm() {
