@@ -4,6 +4,7 @@ import HanTaskCore
 import SwiftUI
 
 final class HanTaskAppDelegate: NSObject, NSApplicationDelegate {
+    @MainActor static weak var activeViewModel: DaemonViewModel?
     @MainActor static var activeLock: SingleInstanceLock?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -11,6 +12,7 @@ final class HanTaskAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        Self.activeViewModel?.stopPolling()
         Self.activeLock?.release()
         Self.activeLock = nil
     }
@@ -38,26 +40,36 @@ struct HanTaskApp: App {
             fputs("[HanTaskApp] 단일 인스턴스 잠금 오류: \(error.localizedDescription)\n", stderr)
             Darwin.exit(1)
         }
-        _viewModel = State(initialValue: DaemonViewModel(paths: paths))
+        let vm = DaemonViewModel(paths: paths)
+        HanTaskAppDelegate.activeViewModel = vm
+        _viewModel = State(initialValue: vm)
+        Task { @MainActor in
+            await vm.bootstrap()
+        }
+    }
+
+    private var menuIcon: String {
+        guard viewModel.isConnected else { return "clock.badge.exclamationmark" }
+        return viewModel.hasFailedJob ? "exclamationmark.circle" : "clock.badge.checkmark"
     }
 
     var body: some Scene {
-        MenuBarExtra("HanTask", systemImage: viewModel.isConnected ? "clock.badge.checkmark" : "clock.badge.exclamationmark") {
+        MenuBarExtra("HanTask", systemImage: menuIcon) {
             MenuBarContentView(viewModel: viewModel)
         }
         .menuBarExtraStyle(.window)
 
-        Window("HanTask 작업 추가", id: "add-job") {
+        Window("새 작업", id: "add-job") {
             JobEditorView(viewModel: viewModel, editingJob: nil)
-                .frame(minWidth: 460, minHeight: 460)
+                .frame(minWidth: 500, idealWidth: 540, minHeight: 500)
         }
-        .defaultSize(width: 500, height: 540)
+        .defaultSize(width: 520, height: 580)
 
-        Window("HanTask 작업 편집", id: "edit-job") {
+        Window("작업 편집", id: "edit-job") {
             EditJobWindowView(viewModel: viewModel)
-                .frame(minWidth: 460, minHeight: 460)
+                .frame(minWidth: 500, idealWidth: 540, minHeight: 500)
         }
-        .defaultSize(width: 500, height: 560)
+        .defaultSize(width: 520, height: 610)
 
         Window("HanTask 로그 및 이력", id: "job-detail") {
             JobDetailView(viewModel: viewModel)
@@ -71,12 +83,22 @@ private struct MenuBarContentView: View {
     @Bindable var viewModel: DaemonViewModel
     @Environment(\.openWindow) private var openWindow
 
+    @State private var pendingDeleteSnapshot: JobStatusSnapshot?
+
     private var connectionStatusText: String {
-        guard viewModel.isConnected else { return "데몬 오프라인" }
-        let total = viewModel.jobs.count
-        guard total > 0 else { return "연결됨" }
-        let running = viewModel.jobs.filter(\.isRunning).count
-        return "연결됨 · \(running)/\(total) 실행 중"
+        switch viewModel.connectionState {
+        case .checking: return "확인 중…"
+        case .startingDaemon: return "데몬 시작 중…"
+        case .offline: return "데몬 오프라인"
+        case .connected:
+            let running = viewModel.jobs.filter(\.isRunning).count
+            return "연결됨 · \(running)/\(viewModel.jobs.count) 실행 중"
+        }
+    }
+
+    private func addJob() {
+        openWindow(id: "add-job")
+        NSApp.activate(ignoringOtherApps: true)
     }
 
     var body: some View {
@@ -85,6 +107,7 @@ private struct MenuBarContentView: View {
                 Circle()
                     .fill(viewModel.isConnected ? Color.green : Color.red)
                     .frame(width: 8, height: 8)
+                    .accessibilityHidden(true)
                 Text("HanTask")
                     .font(.headline)
                 Text(connectionStatusText)
@@ -102,39 +125,78 @@ private struct MenuBarContentView: View {
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .focusEffectDisabled()
                 .help("새로고침")
+                .accessibilityLabel("작업 목록 새로고침")
+                .keyboardShortcut("r")
+                .disabled(viewModel.isStartingDaemon || viewModel.connectionState == .checking)
 
-                Button("+ 작업 추가") {
-                    openWindow(id: "add-job")
-                    NSApp.activate(ignoringOtherApps: true)
-                }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.small)
-                .focusEffectDisabled()
+                Button("+ 작업 추가", action: addJob)
+                    .keyboardShortcut("n")
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                    .disabled(!viewModel.isConnected)
             }
 
-            if let error = viewModel.lastError {
-                Text(error)
-                    .font(.caption)
-                    .foregroundStyle(.red)
-                    .lineLimit(3)
+            if viewModel.isNonDefaultHome {
+                let home = viewModel.paths.homeDirectoryURL
+                Text("격리: \(home.lastPathComponent)")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .padding(.horizontal, 6)
+                    .background(.quaternary, in: Capsule())
+                    .help(home.path)
+            }
+            if let error = viewModel.daemonStartError {
+                ErrorBanner(message: error, dismiss: viewModel.clearDaemonStartError)
+            } else if let error = viewModel.actionError {
+                ErrorBanner(message: error, dismiss: viewModel.clearActionError)
             }
 
             Divider()
 
-            if viewModel.jobs.isEmpty {
-                Text(viewModel.isConnected ? "등록된 작업이 없습니다." : "hantaskd가 실행 중인지 확인하세요.")
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-                    .frame(maxWidth: .infinity, minHeight: 72, alignment: .center)
-            } else if viewModel.jobs.count > 6 {
-                ScrollView {
-                    jobListStack
+            if viewModel.connectionState == .checking {
+                HStack {
+                    ProgressView().controlSize(.small)
+                    Text("데몬 상태 확인 중…")
                 }
-                .frame(height: 320)
+                .frame(maxWidth: .infinity, minHeight: 72)
+            } else if !viewModel.isConnected {
+                VStack(spacing: 10) {
+                    Image(systemName: "bolt.horizontal.circle")
+                        .font(.system(size: 28, weight: .regular))
+                        .symbolRenderingMode(.hierarchical)
+                        .foregroundStyle(.secondary)
+                    VStack(spacing: 3) {
+                        Text("데몬이 실행 중이지 않습니다")
+                            .font(.callout.weight(.medium))
+                        Text("작업을 관리하려면 hantaskd를 시작하세요.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Button(viewModel.isStartingDaemon ? "데몬 시작 중…" : "데몬 시작") {
+                        Task { await viewModel.startDaemon() }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                    .disabled(viewModel.isStartingDaemon)
+                }
+                .frame(maxWidth: .infinity, minHeight: 118, alignment: .center)
+            } else if viewModel.jobs.isEmpty {
+                VStack {
+                    Text("등록된 작업이 없습니다.")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                    Button("첫 작업 추가", action: addJob)
+                        .buttonStyle(.borderedProminent)
+                }
+                .frame(maxWidth: .infinity, minHeight: 80)
             } else {
-                jobListStack
+                ViewThatFits(in: .vertical) {
+                    jobListStack.fixedSize(horizontal: false, vertical: true)
+                    ScrollView { jobListStack }.frame(height: 340)
+                }
+                .frame(maxHeight: 340)
             }
 
             Divider()
@@ -144,26 +206,30 @@ private struct MenuBarContentView: View {
                     .font(.caption2)
                     .foregroundStyle(.secondary)
                 Spacer()
-                Button {
+                Button("종료") {
                     NSApplication.shared.terminate(nil)
-                } label: {
-                    Image(systemName: "power")
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(.secondary)
-                        .frame(width: 24, height: 24)
-                        .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
-                .focusEffectDisabled()
+                .controlSize(.small)
                 .help("GUI 종료 (작업은 계속 유지됨)")
-                .accessibilityLabel("GUI 종료")
             }
         }
         .padding(14)
         .frame(width: 420)
-        .task {
-            viewModel.startPolling()
-            await viewModel.refresh()
+        .confirmationDialog(
+            "'\(pendingDeleteSnapshot?.job.name ?? "")' 작업을 삭제할까요?",
+            isPresented: Binding(
+                get: { pendingDeleteSnapshot != nil },
+                set: { if !$0 { pendingDeleteSnapshot = nil } }
+            ),
+            titleVisibility: .visible,
+            presenting: pendingDeleteSnapshot
+        ) { snap in
+            Button("삭제", role: .destructive) {
+                Task { await viewModel.removeJob(snap.job.name) }
+            }
+            Button("취소", role: .cancel) {}
+        } message: { _ in
+            Text("실행 중인 작업은 중지되고 작업 설정과 실행 이력이 영구 삭제됩니다. 로그 파일은 디스크에 유지됩니다.")
         }
     }
 
@@ -173,12 +239,11 @@ private struct MenuBarContentView: View {
                 JobRowView(
                     snapshot: snapshot,
                     viewModel: viewModel,
+                    onDelete: { pendingDeleteSnapshot = snapshot },
                     onInspect: {
-                        Task {
-                            await viewModel.selectJobForDetails(snapshot.job.name)
-                            openWindow(id: "job-detail")
-                            NSApp.activate(ignoringOtherApps: true)
-                        }
+                        openWindow(id: "job-detail")
+                        NSApp.activate(ignoringOtherApps: true)
+                        Task { await viewModel.selectJobForDetails(snapshot.job.name) }
                     },
                     onEdit: {
                         viewModel.editingJob = snapshot.job
@@ -194,39 +259,38 @@ private struct MenuBarContentView: View {
 private struct JobRowView: View {
     let snapshot: JobStatusSnapshot
     let viewModel: DaemonViewModel
+    let onDelete: () -> Void
     let onInspect: () -> Void
     let onEdit: () -> Void
 
     private var statusColor: Color {
-        if !snapshot.job.enabled { return .gray }
+        if !snapshot.job.enabled { return snapshot.isRunning ? .orange : .gray }
         if snapshot.isRunning { return .green }
         if snapshot.lastRun?.status == .failed { return .red }
         return .secondary
     }
 
-    private var kindLabel: String {
-        switch snapshot.job.kind {
-        case .keepAlive: return "상시"
-        case .cron: return "Cron"
-        case .onLogin: return "로그인"
-        }
-    }
-
     private var subtitle: String {
-        if let pid = snapshot.pid {
-            return "실행 중 · PID \(pid)"
+        if snapshot.isRunning && !snapshot.job.enabled {
+            return "실행 중 (비활성)" + (snapshot.pid.map { " · PID \($0)" } ?? "")
         }
-        if !snapshot.job.enabled {
-            return "비활성"
+        if let pid = snapshot.pid { return "실행 중 · PID \(pid)" }
+        if !snapshot.job.enabled { return "비활성화됨" }
+        if snapshot.lastRun?.status == .failed {
+            if let retry = snapshot.nextRestartAt {
+                return "실패 · \(JobDisplayFormatting.formatRestartCountdown(until: retry))"
+            }
+            if let code = snapshot.lastRun?.exitCode { return "실패 · 코드 \(code)" }
+            return "실패"
         }
         if snapshot.job.kind == .cron {
             let expr = snapshot.job.cronExpression ?? "-"
             if let next = snapshot.nextRunAt {
-                return "\(expr) · 다음 \(next.formatted(date: .omitted, time: .shortened))"
+                return "\(expr) · \(JobDisplayFormatting.formatNextRun(next))"
             }
             return expr
         }
-        return "대기 · \(snapshot.job.restartPolicy.rawValue)"
+        return "대기 · \(JobDisplayFormatting.restartPolicyLabel(snapshot.job.restartPolicy))"
     }
 
     var body: some View {
@@ -234,6 +298,7 @@ private struct JobRowView: View {
             Circle()
                 .fill(statusColor)
                 .frame(width: 8, height: 8)
+                .accessibilityHidden(true)
 
             VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 6) {
@@ -242,7 +307,7 @@ private struct JobRowView: View {
                         .fontWeight(.medium)
                         .lineLimit(1)
                         .truncationMode(.middle)
-                    Text(kindLabel)
+                    Text(JobDisplayFormatting.kindShortLabel(snapshot.job.kind))
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                         .padding(.horizontal, 5)
@@ -259,7 +324,7 @@ private struct JobRowView: View {
 
             Spacer(minLength: 8)
 
-            Button(snapshot.isRunning ? "중지" : "시작") {
+            Button(snapshot.isRunning ? "중지" : (snapshot.job.enabled ? "시작" : "1회 실행")) {
                 Task {
                     if snapshot.isRunning {
                         await viewModel.stopJob(snapshot.job.name)
@@ -270,7 +335,7 @@ private struct JobRowView: View {
             }
             .controlSize(.small)
             .frame(minWidth: 44)
-            .focusEffectDisabled()
+            .disabled(viewModel.isJobBusy(snapshot.job.name))
 
             Button {
                 onInspect()
@@ -282,7 +347,7 @@ private struct JobRowView: View {
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .focusEffectDisabled()
+            .accessibilityLabel("\(snapshot.job.name) 로그 및 이력 보기")
             .help("로그 및 이력 보기")
 
             Menu {
@@ -294,7 +359,7 @@ private struct JobRowView: View {
                 }
                 Divider()
                 Button("삭제", role: .destructive) {
-                    Task { await viewModel.removeJob(snapshot.job.name) }
+                    onDelete()
                 }
             } label: {
                 Image(systemName: "ellipsis.circle")
@@ -306,7 +371,8 @@ private struct JobRowView: View {
             .menuStyle(.borderlessButton)
             .menuIndicator(.hidden)
             .fixedSize()
-            .focusEffectDisabled()
+            .disabled(viewModel.isJobBusy(snapshot.job.name))
+            .accessibilityLabel("\(snapshot.job.name) 추가 작업")
             .help("추가 작업")
         }
         .padding(.horizontal, 10)
@@ -335,274 +401,28 @@ private struct EditJobWindowView: View {
     }
 }
 
-private struct JobEditorView: View {
-    let viewModel: DaemonViewModel
-    let editingJob: JobDefinition?
-    @Environment(\.dismiss) private var dismiss
-
-    @State private var name: String
-    @State private var kind: JobKind
-    @State private var cronExpression: String
-    @State private var missedPolicy: MissedSchedulePolicy
-    @State private var restartPolicy: RestartPolicy
-    @State private var commandLine: String
-    @State private var workingDirectory: String
-    @State private var envText: String
-    @State private var enabled: Bool
-    @State private var formError: String?
-
-    init(viewModel: DaemonViewModel, editingJob: JobDefinition?) {
-        self.viewModel = viewModel
-        self.editingJob = editingJob
-        if let job = editingJob {
-            _name = State(initialValue: job.name)
-            _kind = State(initialValue: job.kind)
-            _cronExpression = State(initialValue: job.cronExpression ?? "0 3 * * *")
-            _missedPolicy = State(initialValue: job.missedSchedulePolicy)
-            _restartPolicy = State(initialValue: job.restartPolicy)
-            _commandLine = State(initialValue: CommandTokenizer.format(job.command))
-            _workingDirectory = State(initialValue: job.workingDirectory ?? "")
-            let sortedEnv = job.environment.keys.sorted().map { "\($0)=\(job.environment[$0] ?? "")" }.joined(separator: "\n")
-            _envText = State(initialValue: sortedEnv)
-            _enabled = State(initialValue: job.enabled)
-        } else {
-            _name = State(initialValue: "")
-            _kind = State(initialValue: .keepAlive)
-            _cronExpression = State(initialValue: "0 3 * * *")
-            _missedPolicy = State(initialValue: .skip)
-            _restartPolicy = State(initialValue: .onFailure)
-            _commandLine = State(initialValue: "")
-            _workingDirectory = State(initialValue: "")
-            _envText = State(initialValue: "")
-            _enabled = State(initialValue: true)
-        }
-    }
-
-    private var isEditing: Bool { editingJob != nil }
-
-    private var cronPreview: (text: String, isError: Bool) {
-        let trimmed = cronExpression.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else {
-            return ("Cron 표현식을 입력하세요.", true)
-        }
-        do {
-            let expr = try CronExpression(trimmed)
-            if let next = expr.nextDate(after: Date()) {
-                return (next.formatted(date: .abbreviated, time: .shortened), false)
-            }
-            return ("향후 4년 내 실행 일정이 없습니다.", true)
-        } catch {
-            return (error.localizedDescription, true)
-        }
-    }
-
-    private var canSubmit: Bool {
-        !viewModel.isBusy
-            && !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            && !commandLine.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-    }
+private struct ErrorBanner: View {
+    let message: String
+    let dismiss: () -> Void
 
     var body: some View {
-        VStack(spacing: 0) {
-            Form {
-                Section("기본 정보") {
-                    TextField("작업 이름", text: $name, prompt: Text("예: heartbeat, backup-daily"))
-                        .textFieldStyle(.roundedBorder)
-                        .disabled(isEditing)
-
-                    if isEditing {
-                        Toggle("활성화", isOn: $enabled)
-                    }
-
-                    Picker("실행 유형", selection: $kind) {
-                        Text("상시 실행 (keep-alive)").tag(JobKind.keepAlive)
-                        Text("Cron 예약 (cron)").tag(JobKind.cron)
-                        Text("로그인 시 1회 (on-login)").tag(JobKind.onLogin)
-                    }
-
-                    if kind == .cron {
-                        TextField("Cron 표현식", text: $cronExpression, prompt: Text("예: 0 3 * * * 또는 @daily"))
-                            .textFieldStyle(.roundedBorder)
-                            .font(.system(.body, design: .monospaced))
-
-                        LabeledContent("다음 실행") {
-                            let preview = cronPreview
-                            Text(preview.text)
-                                .font(.caption)
-                                .monospacedDigit()
-                                .foregroundStyle(preview.isError ? Color.red : Color.secondary)
-                        }
-
-                        Picker("놓친 예약", selection: $missedPolicy) {
-                            Text("건너뛰기 (skip)").tag(MissedSchedulePolicy.skip)
-                            Text("1회 보정 실행 (run-once)").tag(MissedSchedulePolicy.runOnce)
-                        }
-                    }
-
-                    Picker("재시작 정책", selection: $restartPolicy) {
-                        Text("안 함 (never)").tag(RestartPolicy.never)
-                        Text("실패 시 (on-failure)").tag(RestartPolicy.onFailure)
-                        Text("항상 (always)").tag(RestartPolicy.always)
-                    }
-                }
-
-                Section("실행 설정") {
-                    TextField("실행 명령", text: $commandLine, prompt: Text("예: /opt/homebrew/bin/macmon serve --host 127.0.0.1"))
-                        .textFieldStyle(.roundedBorder)
-                        .font(.system(.body, design: .monospaced))
-
-                    LabeledContent("작업 디렉터리") {
-                        HStack(spacing: 6) {
-                            TextField("", text: $workingDirectory, prompt: Text("선택 사항"))
-                                .textFieldStyle(.roundedBorder)
-                                .labelsHidden()
-                            Button("선택…") {
-                                pickWorkingDirectory()
-                            }
-                            .controlSize(.small)
-                        }
-                    }
-                }
-
-                Section("환경 변수 (선택)") {
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text("한 줄에 하나씩 KEY=VALUE 형식으로 입력하세요.")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                        TextEditor(text: $envText)
-                            .scrollContentBackground(.hidden)
-                            .font(.system(.caption, design: .monospaced))
-                            .frame(height: 84)
-                            .padding(4)
-                            .background(Color(nsColor: .textBackgroundColor).opacity(0.6))
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 6)
-                                    .stroke(Color.primary.opacity(0.12), lineWidth: 1)
-                            )
-                            .clipShape(RoundedRectangle(cornerRadius: 6))
-                    }
-                }
-            }
-            .formStyle(.grouped)
-
-            Divider()
-
-            HStack(spacing: 10) {
-                if let formError {
-                    Text(formError)
-                        .font(.caption)
-                        .foregroundStyle(.red)
-                        .lineLimit(2)
-                } else if isEditing {
-                    Text("실행 중인 keep-alive 작업은 저장 시 자동으로 재시작됩니다.")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                }
-                Spacer(minLength: 8)
-                Button("취소") {
-                    dismiss()
-                }
-                .keyboardShortcut(.cancelAction)
-                Button(isEditing ? "저장" : "등록") {
-                    Task { await submit() }
-                }
-                .buttonStyle(.borderedProminent)
-                .keyboardShortcut(.defaultAction)
-                .disabled(!canSubmit)
-            }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 12)
+        HStack {
+            Text(message).textSelection(.enabled)
+            Spacer()
+            Button(action: dismiss) { Image(systemName: "xmark.circle.fill") }
+                .buttonStyle(.plain)
+                .accessibilityLabel("오류 닫기")
         }
-        .onChange(of: kind) { oldValue, newValue in
-            guard oldValue != newValue else { return }
-            restartPolicy = newValue == .keepAlive ? .onFailure : .never
-        }
-    }
-
-    private func pickWorkingDirectory() {
-        let panel = NSOpenPanel()
-        panel.canChooseFiles = false
-        panel.canChooseDirectories = true
-        panel.allowsMultipleSelection = false
-        panel.prompt = "선택"
-        if panel.runModal() == .OK, let url = panel.url {
-            workingDirectory = url.path
-        }
-    }
-
-    private func resetForm() {
-        name = ""
-        kind = .keepAlive
-        cronExpression = "0 3 * * *"
-        missedPolicy = .skip
-        restartPolicy = .onFailure
-        commandLine = ""
-        workingDirectory = ""
-        envText = ""
-        enabled = true
-        formError = nil
-    }
-
-    private func submit() async {
-        formError = nil
-        do {
-            let trimmedName = editingJob?.name ?? name.trimmingCharacters(in: .whitespacesAndNewlines)
-            try HanTaskPaths.validateJobName(trimmedName)
-            let tokens = try CommandTokenizer.tokenize(commandLine)
-            guard !tokens.isEmpty else {
-                formError = "실행할 명령을 입력하세요."
-                return
-            }
-            if kind == .cron {
-                _ = try CronExpression(cronExpression)
-            }
-            var envDict: [String: String] = [:]
-            for rawLine in envText.split(whereSeparator: \.isNewline) {
-                let line = rawLine.trimmingCharacters(in: .whitespaces)
-                if line.isEmpty { continue }
-                guard let eq = line.firstIndex(of: "="), eq != line.startIndex else {
-                    formError = "환경 변수 형식 오류: \(line) (KEY=VALUE)"
-                    return
-                }
-                let k = String(line[..<eq])
-                let v = String(line[line.index(after: eq)...])
-                envDict[k] = v
-            }
-            let cwd = workingDirectory.trimmingCharacters(in: .whitespacesAndNewlines)
-            let job = JobDefinition(
-                name: trimmedName,
-                kind: kind,
-                command: tokens,
-                cronExpression: kind == .cron ? cronExpression.trimmingCharacters(in: .whitespacesAndNewlines) : nil,
-                workingDirectory: cwd.isEmpty ? nil : cwd,
-                environment: envDict,
-                restartPolicy: restartPolicy,
-                missedSchedulePolicy: kind == .cron ? missedPolicy : .skip,
-                enabled: enabled,
-                createdAt: editingJob?.createdAt ?? Date(),
-                updatedAt: Date()
-            )
-            let ok: Bool
-            if let existing = editingJob {
-                ok = await viewModel.updateJob(originalName: existing.name, job: job)
-            } else {
-                ok = await viewModel.addJob(job)
-            }
-            if ok {
-                if !isEditing {
-                    resetForm()
-                }
-                dismiss()
-            } else {
-                formError = viewModel.lastError ?? (isEditing ? "저장에 실패했습니다." : "등록에 실패했습니다.")
-            }
-        } catch {
-            formError = error.localizedDescription
-        }
+        .font(.caption)
+        .foregroundStyle(.red)
+        .padding(8)
+        .background(Color.red.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
     }
 }
 
 private struct JobDetailView: View {
+    @State private var autoScrollToBottom = true
+    @State private var didCopyLogs = false
     let viewModel: DaemonViewModel
     @Environment(\.openWindow) private var openWindow
 
@@ -616,33 +436,32 @@ private struct JobDetailView: View {
     }
 
     private func statusColor(for snapshot: JobStatusSnapshot) -> Color {
-        if !snapshot.job.enabled { return .gray }
+        if !snapshot.job.enabled { return snapshot.isRunning ? .orange : .gray }
         if snapshot.isRunning { return .green }
         if snapshot.lastRun?.status == .failed { return .red }
         return .secondary
     }
 
-    private func kindLabel(for kind: JobKind) -> String {
-        switch kind {
-        case .keepAlive: return "상시"
-        case .cron: return "Cron"
-        case .onLogin: return "로그인"
-        }
-    }
-
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
+            if let error = viewModel.detailError {
+                ErrorBanner(message: error, dismiss: viewModel.clearDetailError)
+            }
+            if let error = viewModel.actionError {
+                ErrorBanner(message: error, dismiss: viewModel.clearActionError)
+            }
             if let name = viewModel.selectedJobName {
                 HStack(spacing: 8) {
                     if let snapshot = viewModel.selectedJob {
                         Circle()
                             .fill(statusColor(for: snapshot))
                             .frame(width: 9, height: 9)
+                            .accessibilityHidden(true)
                     }
                     Text(name)
                         .font(.title3.monospaced().bold())
                     if let snapshot = viewModel.selectedJob {
-                        Text(kindLabel(for: snapshot.job.kind))
+                        Text(JobDisplayFormatting.kindLabel(snapshot.job.kind))
                             .font(.caption2)
                             .foregroundStyle(.secondary)
                             .padding(.horizontal, 6)
@@ -658,7 +477,7 @@ private struct JobDetailView: View {
                             NSApp.activate(ignoringOtherApps: true)
                         }
                         .controlSize(.small)
-                        Button(snapshot.isRunning ? "중지" : "시작") {
+                        Button(snapshot.isRunning ? "중지" : (snapshot.job.enabled ? "시작" : "1회 실행")) {
                             Task {
                                 if snapshot.isRunning {
                                     await viewModel.stopJob(name)
@@ -669,6 +488,7 @@ private struct JobDetailView: View {
                             }
                         }
                         .controlSize(.small)
+                        .disabled(viewModel.isJobBusy(name))
                     }
                     Button("새로고침") {
                         Task { await viewModel.refreshSelectedDetails() }
@@ -678,7 +498,7 @@ private struct JobDetailView: View {
 
                 if let snapshot = viewModel.selectedJob {
                     VStack(alignment: .leading, spacing: 4) {
-                        Text("명령: \(snapshot.job.command.joined(separator: " "))")
+                        Text("명령: \(CommandTokenizer.format(snapshot.job.command))")
                             .font(.caption.monospaced())
                             .textSelection(.enabled)
                         HStack(spacing: 12) {
@@ -688,7 +508,7 @@ private struct JobDetailView: View {
                             if let expr = snapshot.job.cronExpression {
                                 Text("Cron: \(expr)")
                             }
-                            Text("재시작: \(snapshot.job.restartPolicy.rawValue)")
+                            Text("재시작: \(JobDisplayFormatting.restartPolicyLabel(snapshot.job.restartPolicy))")
                         }
                         .font(.caption)
                         .foregroundStyle(.secondary)
@@ -707,7 +527,9 @@ private struct JobDetailView: View {
                     Text("최근 실행 이력")
                         .font(.headline)
 
-                    if viewModel.selectedRuns.isEmpty {
+                    if viewModel.isLoadingDetails {
+                        ProgressView().controlSize(.small)
+                    } else if viewModel.selectedRuns.isEmpty {
                         Text("실행 이력이 없습니다.")
                             .font(.caption)
                             .foregroundStyle(.secondary)
@@ -727,7 +549,7 @@ private struct JobDetailView: View {
                                             .font(.caption.monospaced())
                                             .foregroundStyle(.secondary)
                                             .frame(minWidth: 34, alignment: .leading)
-                                        Text(run.status.rawValue)
+                                        Text(JobDisplayFormatting.runStatusLabel(run.status))
                                             .font(.caption2.bold())
                                             .foregroundStyle(statusColor(for: run.status))
                                             .padding(.horizontal, 6)
@@ -735,16 +557,21 @@ private struct JobDetailView: View {
                                             .background(statusColor(for: run.status).opacity(0.14))
                                             .clipShape(RoundedRectangle(cornerRadius: 4))
                                             .frame(minWidth: 68, alignment: .leading)
-                                        Text(run.trigger)
+                                        Text(JobDisplayFormatting.triggerLabel(run.trigger))
                                             .font(.caption)
                                             .foregroundStyle(.secondary)
                                         Spacer()
+                                        if let pid = run.pid {
+                                            Text("PID \(String(pid))").font(.caption.monospacedDigit())
+                                        }
                                         if let code = run.exitCode {
-                                            Text("code \(code)")
+                                            Text("코드 \(code)")
                                                 .font(.caption.monospaced())
                                                 .foregroundStyle(.secondary)
                                         }
-                                        Text(run.startedAt.formatted(date: .abbreviated, time: .standard))
+                                        Text(JobDisplayFormatting.formatDuration(from: run.startedAt, to: run.finishedAt ?? Date()))
+                                            .font(.caption.monospacedDigit())
+                                        Text(JobDisplayFormatting.formatNextRun(run.startedAt))
                                             .font(.caption2.monospacedDigit())
                                             .foregroundStyle(.secondary)
                                     }
@@ -766,41 +593,7 @@ private struct JobDetailView: View {
                     }
                 }
 
-                VStack(alignment: .leading, spacing: 6) {
-                    HStack {
-                        Text("로그 (최근 200줄)")
-                            .font(.headline)
-                        Spacer()
-                        Button("로그 복사") {
-                            NSPasteboard.general.clearContents()
-                            NSPasteboard.general.setString(viewModel.selectedLogText, forType: .string)
-                        }
-                        .controlSize(.small)
-                        if let logPath = viewModel.selectedJob?.logPath, !logPath.isEmpty {
-                            Button("Finder에서 보기") {
-                                let url = URL(fileURLWithPath: logPath)
-                                if FileManager.default.fileExists(atPath: logPath) {
-                                    NSWorkspace.shared.activateFileViewerSelecting([url])
-                                }
-                            }
-                            .controlSize(.small)
-                        }
-                    }
-
-                    ScrollView {
-                        Text(viewModel.selectedLogText)
-                            .font(.system(.caption, design: .monospaced))
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .textSelection(.enabled)
-                            .padding(10)
-                    }
-                    .background(Color(nsColor: .textBackgroundColor))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 8)
-                            .stroke(Color.primary.opacity(0.1), lineWidth: 1)
-                    )
-                    .clipShape(RoundedRectangle(cornerRadius: 8))
-                }
+                logSection.id(name)
             } else {
                 Text("메뉴바 목록에서 작업의 로그 아이콘을 선택하세요.")
                     .foregroundStyle(.secondary)
@@ -808,5 +601,82 @@ private struct JobDetailView: View {
             }
         }
         .padding(16)
+        .onAppear { viewModel.setDetailWindowOpen(true) }
+        .onDisappear { viewModel.setDetailWindowOpen(false) }
+        .onChange(of: viewModel.selectedJobName) { didCopyLogs = false }
+    }
+
+    private var logText: String {
+        if case let .content(text, _) = viewModel.selectedLogState { return text }
+        return ""
+    }
+
+    private var logSection: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text("로그 (최근 200줄)").font(.headline)
+                if case .content(_, true) = viewModel.selectedLogState {
+                    Text("(끝부분만 표시됨)").font(.caption2).foregroundStyle(.secondary)
+                }
+                Spacer()
+                Toggle("하단 고정", isOn: $autoScrollToBottom)
+                Button(didCopyLogs ? "복사됨" : "로그 복사") {
+                    NSPasteboard.general.clearContents()
+                    didCopyLogs = NSPasteboard.general.setString(logText, forType: .string)
+                }
+                .disabled(logText.isEmpty || didCopyLogs)
+                .task(id: didCopyLogs) {
+                    guard didCopyLogs else { return }
+                    do {
+                        try await Task.sleep(for: .milliseconds(1500))
+                        didCopyLogs = false
+                    } catch {}
+                }
+                if let path = viewModel.selectedJob?.logPath {
+                    Button("Finder에서 보기") {
+                        NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)])
+                    }
+                    .disabled(!FileManager.default.fileExists(atPath: path))
+                }
+            }
+            .controlSize(.small)
+
+            Group {
+                if viewModel.isLoadingDetails {
+                    ProgressView().controlSize(.small)
+                } else {
+                    switch viewModel.selectedLogState {
+                    case .missing: Text("로그 파일이 아직 생성되지 않았습니다.")
+                    case .empty: Text("로그가 비어 있습니다.")
+                    case .unreadable(let message):
+                        Text("로그를 읽을 수 없습니다: \(message)").foregroundStyle(.red)
+                    case .content(let text, _):
+                        ScrollViewReader { proxy in
+                            ScrollView {
+                                VStack(spacing: 0) {
+                                    Text(verbatim: text)
+                                        .font(.caption.monospaced())
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                        .textSelection(.enabled)
+                                        .padding(10)
+                                    Color.clear.frame(height: 1).id("log-bottom")
+                                }
+                            }
+                            .onChange(of: text, initial: true) {
+                                if autoScrollToBottom { proxy.scrollTo("log-bottom", anchor: .bottom) }
+                            }
+                            .onChange(of: autoScrollToBottom) {
+                                if autoScrollToBottom { proxy.scrollTo("log-bottom", anchor: .bottom) }
+                            }
+                        }
+                    }
+                }
+            }
+            .font(.caption)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(Color(nsColor: .textBackgroundColor))
+            .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.primary.opacity(0.1)))
+            .clipShape(RoundedRectangle(cornerRadius: 8))
+        }
     }
 }
