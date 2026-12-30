@@ -1,0 +1,67 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-test:
+    name: Build, Test, Bundle (macOS arm64)
+    runs-on: macos-15
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Show environment
+        run: |
+          sw_vers
+          swift --version
+          uname -m
+
+      - name: Validate scripts
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash -n scripts/bundle-app.sh scripts/smoke-test.sh
+          if ./scripts/bundle-app.sh invalid-arg >/dev/null 2>&1; then
+            echo "Expected invalid-arg to fail"
+            exit 1
+          else
+            rc=$?
+            test "$rc" -eq 2
+          fi
+
+      - name: Build
+        run: swift build
+
+      - name: Test
+        run: swift test
+
+      - name: Bundle debug app
+        env:
+          HANTASK_ARCH: arm64
+        run: ./scripts/bundle-app.sh debug
+
+      - name: Verify bundle
+        shell: bash
+        run: |
+          set -euo pipefail
+          plutil -lint dist/HanTask.app/Contents/Info.plist
+          codesign --verify --deep --strict dist/HanTask.app
+          for binary in HanTaskApp hantaskd hantask; do
+            arch="$(lipo -archs "dist/HanTask.app/Contents/MacOS/${binary}")"
+            echo "${binary}: ${arch}"
+            test "$arch" = "arm64"
+          done
+
+      - name: Smoke test bundled daemon and CLI
+        run: ./scripts/smoke-test.sh dist/HanTask.app/Contents/MacOS

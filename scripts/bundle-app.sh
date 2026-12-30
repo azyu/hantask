@@ -10,13 +10,16 @@ if [[ $# -gt 1 || ( "$CONFIG" != debug && "$CONFIG" != release ) ]]; then
   exit 2
 fi
 
+BUILD_ARGS=()
 if [[ "$CONFIG" == "release" ]]; then
-  swift build -c release
-  BIN_DIR="$(swift build -c release --show-bin-path)"
-else
-  swift build
-  BIN_DIR="$(swift build --show-bin-path)"
+  BUILD_ARGS+=(-c release)
 fi
+if [[ -n "${HANTASK_ARCH:-}" ]]; then
+  BUILD_ARGS+=(--arch "$HANTASK_ARCH")
+fi
+
+swift build "${BUILD_ARGS[@]}"
+BIN_DIR="$(swift build "${BUILD_ARGS[@]}" --show-bin-path)"
 
 DIST_DIR="$ROOT_DIR/dist"
 APP_DIR="$DIST_DIR/HanTask.app"
@@ -57,7 +60,7 @@ cat > "$STAGING_DIR/Contents/Info.plist" <<PLIST
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>${HANTASK_VERSION:-0.2.0}</string>
+	<string>${HANTASK_VERSION:-0.0.1}</string>
 	<key>CFBundleVersion</key>
 	<string>${HANTASK_BUILD:-1}</string>
 	<key>LSMinimumSystemVersion</key>
@@ -69,7 +72,12 @@ cat > "$STAGING_DIR/Contents/Info.plist" <<PLIST
 PLIST
 
 plutil -lint "$STAGING_DIR/Contents/Info.plist"
-codesign --force --deep --sign - "$STAGING_DIR"
+CODESIGN_IDENTITY="${CODESIGN_IDENTITY:--}"
+if [[ "$CODESIGN_IDENTITY" == "-" ]]; then
+  codesign --force --deep --sign - "$STAGING_DIR"
+else
+  codesign --force --deep --options runtime --timestamp --sign "$CODESIGN_IDENTITY" "$STAGING_DIR"
+fi
 codesign --verify --deep --strict "$STAGING_DIR"
 
 if [[ -e "$APP_DIR" ]]; then
