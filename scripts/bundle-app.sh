@@ -42,6 +42,11 @@ for executable in HanTaskApp hantaskd hantask; do
   test -x "$target"
 done
 
+ICON_SRC="$ROOT_DIR/Resources/AppIcon.icns"
+test -f "$ICON_SRC"
+mkdir -p "$STAGING_DIR/Contents/Resources"
+cp "$ICON_SRC" "$STAGING_DIR/Contents/Resources/AppIcon.icns"
+
 cat > "$STAGING_DIR/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -51,6 +56,8 @@ cat > "$STAGING_DIR/Contents/Info.plist" <<PLIST
 	<string>ko</string>
 	<key>CFBundleExecutable</key>
 	<string>HanTaskApp</string>
+	<key>CFBundleIconFile</key>
+	<string>AppIcon</string>
 	<key>CFBundleIdentifier</key>
 	<string>io.github.azyu.HanTask</string>
 	<key>CFBundleInfoDictionaryVersion</key>
