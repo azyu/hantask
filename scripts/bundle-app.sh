@@ -4,7 +4,12 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT_DIR"
 
-CONFIG="${1:-debug}"
+CONFIG="${1-debug}"
+if [[ $# -gt 1 || ( "$CONFIG" != debug && "$CONFIG" != release ) ]]; then
+  echo "Usage: $0 [debug|release]" >&2
+  exit 2
+fi
+
 if [[ "$CONFIG" == "release" ]]; then
   swift build -c release
   BIN_DIR="$(swift build -c release --show-bin-path)"
@@ -13,16 +18,28 @@ else
   BIN_DIR="$(swift build --show-bin-path)"
 fi
 
-APP_DIR="$ROOT_DIR/dist/HanTask.app"
-rm -rf "$APP_DIR"
-mkdir -p "$APP_DIR/Contents/MacOS"
+DIST_DIR="$ROOT_DIR/dist"
+APP_DIR="$DIST_DIR/HanTask.app"
+STAGING_DIR="$DIST_DIR/.HanTask.app.staging.$$"
+BACKUP_DIR="$DIST_DIR/.HanTask.app.backup.$$"
 
-cp "$BIN_DIR/HanTaskApp" "$APP_DIR/Contents/MacOS/HanTaskApp"
-cp "$BIN_DIR/hantaskd" "$APP_DIR/Contents/MacOS/hantaskd"
-cp "$BIN_DIR/hantask" "$APP_DIR/Contents/MacOS/hantask"
-chmod +x "$APP_DIR/Contents/MacOS/HanTaskApp" "$APP_DIR/Contents/MacOS/hantaskd" "$APP_DIR/Contents/MacOS/hantask"
+cleanup() {
+  if [[ ! -e "$APP_DIR" && -d "$BACKUP_DIR" ]]; then
+    mv "$BACKUP_DIR" "$APP_DIR"
+  fi
+  rm -rf "$STAGING_DIR"
+}
+trap cleanup EXIT
 
-cat > "$APP_DIR/Contents/Info.plist" <<'PLIST'
+mkdir -p "$STAGING_DIR/Contents/MacOS"
+for executable in HanTaskApp hantaskd hantask; do
+  target="$STAGING_DIR/Contents/MacOS/$executable"
+  cp "$BIN_DIR/$executable" "$target"
+  chmod +x "$target"
+  test -x "$target"
+done
+
+cat > "$STAGING_DIR/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -40,9 +57,9 @@ cat > "$APP_DIR/Contents/Info.plist" <<'PLIST'
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>0.2.0</string>
+	<string>${HANTASK_VERSION:-0.2.0}</string>
 	<key>CFBundleVersion</key>
-	<string>1</string>
+	<string>${HANTASK_BUILD:-1}</string>
 	<key>LSMinimumSystemVersion</key>
 	<string>14.0</string>
 	<key>LSUIElement</key>
@@ -51,4 +68,14 @@ cat > "$APP_DIR/Contents/Info.plist" <<'PLIST'
 </plist>
 PLIST
 
-echo "Bundled: $APP_DIR"
+plutil -lint "$STAGING_DIR/Contents/Info.plist"
+codesign --force --deep --sign - "$STAGING_DIR"
+codesign --verify --deep --strict "$STAGING_DIR"
+
+if [[ -e "$APP_DIR" ]]; then
+  mv "$APP_DIR" "$BACKUP_DIR"
+fi
+mv "$STAGING_DIR" "$APP_DIR"
+rm -rf "$BACKUP_DIR"
+
+echo "Bundled: $APP_DIR ($CONFIG)"
