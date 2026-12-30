@@ -122,11 +122,15 @@ public enum ProcessRunner {
             guard FileManager.default.fileExists(atPath: workingDirectory, isDirectory: &directory), directory.boolValue else {
                 throw HanTaskError.ipcError("작업 디렉터리가 존재하지 않습니다: \(workingDirectory)")
             }
+            #if compiler(>=6.2)
             if #available(macOS 26, *) {
                 try check(posix_spawn_file_actions_addchdir(&actions, workingDirectory))
             } else {
                 try check(posix_spawn_file_actions_addchdir_np(&actions, workingDirectory))
             }
+            #else
+            try check(posix_spawn_file_actions_addchdir_np(&actions, workingDirectory))
+            #endif
         }
 
         var attr: posix_spawnattr_t?
