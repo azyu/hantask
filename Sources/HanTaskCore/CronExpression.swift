@@ -118,8 +118,9 @@ public struct CronExpression: Sendable, Equatable {
             }
 
             var v = start
-            while v <= end {
+            while true {
                 values.insert(normalize?(v) ?? v)
+                if step > end - v { break }
                 v += step
             }
         }
@@ -166,89 +167,33 @@ public struct CronExpression: Sendable, Equatable {
     }
 
     public func nextDate(after date: Date, calendar: Calendar = .current) -> Date? {
-        var comps = calendar.dateComponents([.year, .month, .day, .hour, .minute], from: date)
-        comps.second = 0
-        comps.nanosecond = 0
-        guard let base = calendar.date(from: comps),
-              var candidate = calendar.date(byAdding: .minute, value: 1, to: base),
-              let limit = calendar.date(byAdding: .year, value: 4, to: base)
-        else {
-            return nil
-        }
+        let nextEpochMinute = (floor(date.timeIntervalSince1970 / 60.0) + 1.0) * 60.0
+        var candidate = Date(timeIntervalSince1970: nextEpochMinute)
+        guard let limit = calendar.date(byAdding: .year, value: 4, to: candidate) else { return nil }
 
-        let sortedMinutes = minutes.sorted()
-        let sortedHours = hours.sorted()
+        while candidate > date && candidate <= limit {
+            let c = calendar.dateComponents([.month, .day, .weekday, .hour, .minute], from: candidate)
+            guard let month = c.month, let day = c.day, let weekday = c.weekday,
+                  let hour = c.hour, let minute = c.minute else { return nil }
 
-        while candidate <= limit {
-            let c = calendar.dateComponents([.year, .month, .day, .weekday, .hour, .minute], from: candidate)
-            guard let year = c.year,
-                  let month = c.month,
-                  let day = c.day,
-                  let weekday = c.weekday,
-                  let hour = c.hour,
-                  let minute = c.minute
-            else {
-                return nil
-            }
-
+            let skip: Calendar.Component
             if !months.contains(month) {
-                var nextComps = DateComponents(year: year, month: month + 1, day: 1, hour: 0, minute: 0, second: 0)
-                if month == 12 {
-                    nextComps.year = year + 1
-                    nextComps.month = 1
-                }
-                guard let next = calendar.date(from: nextComps) else { return nil }
-                candidate = next
+                skip = .month
+            } else if !matchesDay(dayOfMonth: day, dayOfWeek: weekday - 1) {
+                skip = .day
+            } else if !hours.contains(hour) {
+                skip = .hour
+            } else if minutes.contains(minute) {
+                return candidate
+            } else {
+                // Elapsed minutes preserve both occurrences of a repeated hour.
+                candidate.addTimeInterval(60)
                 continue
             }
 
-            let cronWeekday = weekday - 1
-            if !matchesDay(dayOfMonth: day, dayOfWeek: cronWeekday) {
-                guard let nextDay = calendar.date(byAdding: .day, value: 1, to: calendar.startOfDay(for: candidate)) else {
-                    return nil
-                }
-                candidate = nextDay
-                continue
-            }
-
-            if !hours.contains(hour) {
-                if let nextHour = sortedHours.first(where: { $0 > hour }) {
-                    guard let next = calendar.date(from: DateComponents(year: year, month: month, day: day, hour: nextHour, minute: sortedMinutes[0], second: 0)) else {
-                        return nil
-                    }
-                    candidate = next
-                } else {
-                    guard let nextDay = calendar.date(byAdding: .day, value: 1, to: calendar.startOfDay(for: candidate)) else {
-                        return nil
-                    }
-                    candidate = nextDay
-                }
-                continue
-            }
-
-            if !minutes.contains(minute) {
-                if let nextMinute = sortedMinutes.first(where: { $0 > minute }) {
-                    guard let next = calendar.date(from: DateComponents(year: year, month: month, day: day, hour: hour, minute: nextMinute, second: 0)) else {
-                        return nil
-                    }
-                    candidate = next
-                } else if let nextHour = sortedHours.first(where: { $0 > hour }) {
-                    guard let next = calendar.date(from: DateComponents(year: year, month: month, day: day, hour: nextHour, minute: sortedMinutes[0], second: 0)) else {
-                        return nil
-                    }
-                    candidate = next
-                } else {
-                    guard let nextDay = calendar.date(byAdding: .day, value: 1, to: calendar.startOfDay(for: candidate)) else {
-                        return nil
-                    }
-                    candidate = nextDay
-                }
-                continue
-            }
-
-            return candidate
+            guard let end = calendar.dateInterval(of: skip, for: candidate)?.end else { return nil }
+            candidate = end > candidate ? end : candidate.addingTimeInterval(60)
         }
-
         return nil
     }
 }

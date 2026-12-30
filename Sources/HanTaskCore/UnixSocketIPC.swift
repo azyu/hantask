@@ -23,6 +23,17 @@ private enum SocketHelpers {
         _ = setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
     }
 
+    static func setSocketTimeout(fd: Int32, receiveSeconds: TimeInterval, sendSeconds: TimeInterval) throws {
+        for (option, seconds) in [(SO_RCVTIMEO, receiveSeconds), (SO_SNDTIMEO, sendSeconds)] {
+            let interval = min(max(0.001, seconds), Double(Int32.max))
+            let fraction = interval.truncatingRemainder(dividingBy: 1)
+            var timeout = timeval(tv_sec: Int(interval), tv_usec: Int32(fraction * 1_000_000))
+            guard setsockopt(fd, SOL_SOCKET, option, &timeout, socklen_t(MemoryLayout<timeval>.size)) == 0 else {
+                throw HanTaskError.ipcError("소켓 타임아웃 설정 실패: \(String(cString: strerror(errno)))")
+            }
+        }
+    }
+
     static func writeAll(fd: Int32, data: Data) throws {
         try data.withUnsafeBytes { rawBuffer in
             guard let base = rawBuffer.baseAddress else { return }
@@ -63,26 +74,37 @@ private enum SocketHelpers {
         throw HanTaskError.ipcError("IPC 메시지가 허용 크기를 초과했습니다.")
     }
 
-    static func canConnect(to path: String) -> Bool {
-        guard var addr = try? makeSockAddr(path: path) else { return false }
+    static func canConnect(to path: String) throws -> Bool {
+        var addr = try makeSockAddr(path: path)
         let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
-        guard fd >= 0 else { return false }
+        guard fd >= 0 else {
+            throw HanTaskError.ipcError("소켓 생성 실패: \(String(cString: strerror(errno)))")
+        }
         defer { Darwin.close(fd) }
         disableSigPipe(fd: fd)
+        try setSocketTimeout(fd: fd, receiveSeconds: 1, sendSeconds: 1)
         let rc = withUnsafePointer(to: &addr) { ptr in
             ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
                 Darwin.connect(fd, sockPtr, socklen_t(MemoryLayout<sockaddr_un>.size))
             }
         }
-        return rc == 0
+        if rc == 0 { return true }
+        guard errno == ECONNREFUSED else {
+            throw HanTaskError.ipcError("소켓 연결 확인 실패: \(String(cString: strerror(errno)))")
+        }
+        return false
     }
 }
 
 public struct UnixSocketClient: Sendable {
     public let socketURL: URL
+    public let receiveTimeout: TimeInterval
+    public let sendTimeout: TimeInterval
 
-    public init(socketURL: URL) {
+    public init(socketURL: URL, receiveTimeout: TimeInterval = 15, sendTimeout: TimeInterval = 5) {
         self.socketURL = socketURL
+        self.receiveTimeout = receiveTimeout
+        self.sendTimeout = sendTimeout
     }
 
     public func send(_ request: IPCRequest) throws -> IPCResponse {
@@ -95,6 +117,7 @@ public struct UnixSocketClient: Sendable {
         }
         defer { Darwin.close(fd) }
         SocketHelpers.disableSigPipe(fd: fd)
+        try SocketHelpers.setSocketTimeout(fd: fd, receiveSeconds: receiveTimeout, sendSeconds: sendTimeout)
 
         let rc = withUnsafePointer(to: &addr) { ptr in
             ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
@@ -121,13 +144,21 @@ public final class UnixSocketServer: @unchecked Sendable {
     public typealias RequestHandler = @Sendable (IPCRequest) async -> IPCResponse
 
     public let socketURL: URL
+    public let ioTimeout: TimeInterval
+    public let maxConcurrentConnections: Int
     private let lock = NSLock()
+    private var ownsSocketFile = false
     private var serverFD: Int32 = -1
     private var isStopped = false
     private let acceptQueue = DispatchQueue(label: "io.github.azyu.hantask.ipc.accept", qos: .userInitiated)
+    private let ioQueue = DispatchQueue(label: "io.github.azyu.hantask.ipc.io", qos: .userInitiated, attributes: .concurrent)
+    private let connectionSemaphore: DispatchSemaphore
 
-    public init(socketURL: URL) {
+    public init(socketURL: URL, ioTimeout: TimeInterval = 5, maxConcurrentConnections: Int = 16) {
         self.socketURL = socketURL
+        self.ioTimeout = ioTimeout
+        self.maxConcurrentConnections = max(1, maxConcurrentConnections)
+        self.connectionSemaphore = DispatchSemaphore(value: self.maxConcurrentConnections)
     }
 
     public func start(handler: @escaping RequestHandler) throws {
@@ -137,11 +168,19 @@ public final class UnixSocketServer: @unchecked Sendable {
 
         var addr = try SocketHelpers.makeSockAddr(path: path)
 
-        if fm.fileExists(atPath: path) {
-            if SocketHelpers.canConnect(to: path) {
+        var st = stat()
+        if Darwin.lstat(path, &st) == 0 {
+            guard (st.st_mode & S_IFMT) == S_IFSOCK else {
+                throw HanTaskError.ipcError("소켓 경로에 소켓이 아닌 파일이 이미 존재합니다: \(path)")
+            }
+            if try SocketHelpers.canConnect(to: path) {
                 throw HanTaskError.daemonAlreadyRunning(path)
             }
-            _ = Darwin.unlink(path)
+            guard Darwin.unlink(path) == 0 else {
+                throw HanTaskError.ipcError("소켓 삭제 실패: \(String(cString: strerror(errno)))")
+            }
+        } else if errno != ENOENT {
+            throw HanTaskError.ipcError("소켓 경로 확인 실패: \(String(cString: strerror(errno)))")
         }
 
         let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
@@ -161,7 +200,12 @@ public final class UnixSocketServer: @unchecked Sendable {
             throw HanTaskError.ipcError("소켓 바인드 실패(\(path)): \(msg)")
         }
 
-        _ = Darwin.chmod(path, 0o600)
+        guard Darwin.chmod(path, 0o600) == 0 else {
+            let msg = String(cString: strerror(errno))
+            Darwin.close(fd)
+            _ = Darwin.unlink(path)
+            throw HanTaskError.ipcError("소켓 권한 설정 실패: \(msg)")
+        }
 
         guard Darwin.listen(fd, 64) == 0 else {
             let msg = String(cString: strerror(errno))
@@ -171,6 +215,7 @@ public final class UnixSocketServer: @unchecked Sendable {
         }
 
         lock.lock()
+        ownsSocketFile = true
         self.serverFD = fd
         self.isStopped = false
         lock.unlock()
@@ -187,6 +232,8 @@ public final class UnixSocketServer: @unchecked Sendable {
             return
         }
         isStopped = true
+        let shouldUnlink = ownsSocketFile
+        ownsSocketFile = false
         let fd = serverFD
         serverFD = -1
         lock.unlock()
@@ -195,7 +242,7 @@ public final class UnixSocketServer: @unchecked Sendable {
             _ = Darwin.shutdown(fd, SHUT_RDWR)
             Darwin.close(fd)
         }
-        _ = Darwin.unlink(socketURL.path)
+        if shouldUnlink { _ = Darwin.unlink(socketURL.path) }
     }
 
     deinit {
@@ -222,24 +269,40 @@ public final class UnixSocketServer: @unchecked Sendable {
             }
 
             SocketHelpers.disableSigPipe(fd: clientFD)
-            Task {
-                defer { Darwin.close(clientFD) }
-                let response: IPCResponse
-                do {
-                    let line = try SocketHelpers.readLine(fd: clientFD)
-                    guard !line.isEmpty else { return }
-                    let request = try IPCCoding.makeDecoder().decode(IPCRequest.self, from: line)
-                    response = await handler(request)
-                } catch {
-                    response = .failure(error.localizedDescription)
+            do {
+                try SocketHelpers.setSocketTimeout(fd: clientFD, receiveSeconds: ioTimeout, sendSeconds: ioTimeout)
+            } catch {
+                Darwin.close(clientFD)
+                continue
+            }
+            guard connectionSemaphore.wait(timeout: .now() + .milliseconds(100)) == .success else {
+                Darwin.close(clientFD)
+                continue
+            }
+
+            let semaphore = self.connectionSemaphore
+            let ioQueue = self.ioQueue
+            ioQueue.async {
+                @Sendable func finish(_ response: IPCResponse?) {
+                    defer {
+                        Darwin.close(clientFD)
+                        semaphore.signal()
+                    }
+                    guard let response, var data = try? IPCCoding.makeEncoder().encode(response) else { return }
+                    data.append(0x0A)
+                    try? SocketHelpers.writeAll(fd: clientFD, data: data)
                 }
 
                 do {
-                    var data = try IPCCoding.makeEncoder().encode(response)
-                    data.append(0x0A)
-                    try SocketHelpers.writeAll(fd: clientFD, data: data)
+                    let line = try SocketHelpers.readLine(fd: clientFD)
+                    guard !line.isEmpty else { return finish(nil) }
+                    let request = try IPCCoding.makeDecoder().decode(IPCRequest.self, from: line)
+                    Task {
+                        let response = await handler(request)
+                        ioQueue.async { finish(response) }
+                    }
                 } catch {
-                    // Client disconnected before reading the response; ignore safely.
+                    finish(.failure(error.localizedDescription))
                 }
             }
         }

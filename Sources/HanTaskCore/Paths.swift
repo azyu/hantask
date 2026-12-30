@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 public struct HanTaskPaths: Sendable, Equatable {
@@ -9,6 +10,10 @@ public struct HanTaskPaths: Sendable, Equatable {
 
     public var socketURL: URL {
         homeDirectoryURL.appendingPathComponent("hantaskd.sock")
+    }
+
+    public var daemonLockURL: URL {
+        homeDirectoryURL.appendingPathComponent("hantaskd.lock")
     }
 
     public var guiLockURL: URL {
@@ -38,9 +43,12 @@ public struct HanTaskPaths: Sendable, Equatable {
     }
 
     public func ensureDirectoriesExist() throws {
-        let fm = FileManager.default
-        try fm.createDirectory(at: homeDirectoryURL, withIntermediateDirectories: true)
-        try fm.createDirectory(at: logsDirectoryURL, withIntermediateDirectories: true)
+        for url in [homeDirectoryURL, logsDirectoryURL] {
+            try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+            guard Darwin.chmod(url.path, 0o700) == 0 else {
+                throw HanTaskError.ipcError("디렉터리 권한 설정 실패(\(url.path)): \(String(cString: strerror(errno)))")
+            }
+        }
     }
 
     public static func validateJobName(_ name: String) throws {

@@ -66,4 +66,31 @@ final class CronExpressionTests: XCTestCase {
         XCTAssertThrowsError(try CronExpression("0 24 * * *"))
         XCTAssertThrowsError(try CronExpression("*/0 * * * *"))
     }
+
+    func testLargeStepDoesNotOverflow() throws {
+        XCTAssertEqual(try CronExpression("1/9223372036854775807 * * * *").minutes, [1])
+        XCTAssertEqual(try CronExpression("0/9223372036854775807 * * * *").minutes, [0])
+    }
+
+    func testDSTFallBackNextDateStrictlyAdvances() throws {
+        var ny = Calendar(identifier: .gregorian)
+        ny.timeZone = TimeZone(identifier: "America/New_York")!
+        let cron = try CronExpression("30 1 * * *")
+        let second = date(year: 2026, month: 11, day: 1, hour: 6, minute: 30)
+        let next = try XCTUnwrap(cron.nextDate(after: second, calendar: ny))
+        XCTAssertGreaterThan(next, second)
+        XCTAssertEqual(next, date(year: 2026, month: 11, day: 2, hour: 6, minute: 30))
+        XCTAssertEqual(cron.nextDate(after: second.addingTimeInterval(-3600), calendar: ny), second)
+        XCTAssertEqual(cron.nextDate(after: second.addingTimeInterval(-600), calendar: ny), second)
+    }
+
+    func testDSTSpringForwardNextDateAdvances() throws {
+        var ny = Calendar(identifier: .gregorian)
+        ny.timeZone = TimeZone(identifier: "America/New_York")!
+        let beforeGap = date(year: 2026, month: 3, day: 8, hour: 6, minute: 59)
+        let cron = try CronExpression("30 2 * * *")
+        let next = try XCTUnwrap(cron.nextDate(after: beforeGap, calendar: ny))
+        XCTAssertGreaterThan(next, beforeGap)
+        XCTAssertEqual(next, date(year: 2026, month: 3, day: 9, hour: 6, minute: 30))
+    }
 }
